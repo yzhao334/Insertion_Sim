@@ -162,6 +162,8 @@ def run_demo(
     seed: int = 0,
     record_path: Path | None = None,
     record_gif_path: Path | None = None,
+    misalign_mm: float = 0.0,
+    random_insert: bool = False,
 ) -> Tuple[bool, float, float, float]:
     register_all()
     want_render = (record_path is not None) or (record_gif_path is not None)
@@ -204,6 +206,21 @@ def run_demo(
     sock_z = sock_R0[:, 2]
     sock_floor = sock_p0 + spec.socket_floor_z * sock_z
     R_sock_pinch = _desired_pinch_mat(sock_R0)
+
+    fail_mode = bool(random_insert or misalign_mm > 0.0)
+    rng_fail = np.random.default_rng(seed + 1009)
+    fail_offset = np.zeros(3, dtype=np.float64)
+    R_insert_pinch = R_sock_pinch
+    if random_insert:
+        r_off = float(rng_fail.uniform(0.0030, 0.0050))
+        ang = float(rng_fail.uniform(0.0, 2.0 * math.pi))
+        fail_offset = r_off * (math.cos(ang) * sock_R0[:, 0] + math.sin(ang) * sock_R0[:, 1])
+        yaw_err = float(rng_fail.choice([-1.0, 1.0]) * math.radians(rng_fail.uniform(18.0, 28.0)))
+        R_insert_pinch = _desired_pinch_mat(sock_R0 @ Rotation.from_euler("z", yaw_err).as_matrix())
+    elif misalign_mm > 0.0:
+        d_m = float(misalign_mm) * 1e-3
+        fail_offset = d_m * (0.8 * sock_R0[:, 0] + 0.6 * sock_R0[:, 1])
+    insert_dither = np.zeros(3, dtype=np.float64)
 
     phase = "APPROACH_PLUG"
     phase_t = 0.0
@@ -252,41 +269,55 @@ def run_demo(
                 phase, phase_t = "ALIGN_SOCKET", 0.0
                 pos_trim[:] = 0.0
         elif phase == "ALIGN_SOCKET":
-            des_plug = sock_floor + (spec.cavity_depth + 0.008) * sock_z
+            des_plug = sock_floor + (spec.cavity_depth + 0.008) * sock_z + fail_offset
             tp = des_plug + spec.grasp_z * sock_z
-            tR = R_sock_pinch
+            tR = R_insert_pinch
             gc = GRIPPER_CLOSED
             if phase_t > 0.3 * time_scale:
                 pos_trim = np.clip(pos_trim + 0.07 * (des_plug - plug_p), -0.025, 0.025)
-            rad_tol = min(0.0008, max(0.00004, 0.6 * uw.clearance_mm * 1e-3))
-            if (rad_now < rad_tol and abs(ax_now - (spec.cavity_depth + 0.008)) < 0.005 and phase_t > 1.2 * time_scale) or phase_t > 4.2 * time_scale:
+            rad_tol = 0.0020 if fail_mode else min(0.0008, max(0.00004, 0.6 * uw.clearance_mm * 1e-3))
+            err_xy = float(np.linalg.norm(des_plug - plug_p))
+            ready = (err_xy < rad_tol) if fail_mode else (rad_now < rad_tol and abs(ax_now - (spec.cavity_depth + 0.008)) < 0.005)
+            if (ready and phase_t > 1.2 * time_scale) or phase_t > 4.2 * time_scale:
                 phase, phase_t = "INSERT_SOCKET", 0.0
                 insert_ax_cmd = max(spec.cavity_depth + 0.003, ax_now)
+                insert_dither[:] = 0.0
+                if fail_mode:
+                    pos_trim[:] = 0.0
         elif phase == "INSERT_SOCKET":
             feed_rate = (0.010 if uw.clearance_mm <= 0.15 else 0.015) / time_scale
             insert_ax_cmd = max(-0.003, insert_ax_cmd - feed_rate * CTRL_DT)
-            des_plug = sock_floor + insert_ax_cmd * sock_z
+            if random_insert:
+                step_j = rng_fail.normal(0.0, 0.00025, size=2)
+                insert_dither = np.clip(
+                    insert_dither + step_j[0] * sock_R0[:, 0] + step_j[1] * sock_R0[:, 1],
+                    -0.0015,
+                    0.0015,
+                )
+            des_plug = sock_floor + insert_ax_cmd * sock_z + fail_offset + insert_dither
             tp = des_plug + spec.grasp_z * sock_z
-            tR = R_sock_pinch
+            tR = R_insert_pinch
             gc = GRIPPER_CLOSED
-            if ax_now > spec.cavity_depth - 0.001 or (uw.clearance_mm <= 0.15 and ax_now > 0.002):
+            if fail_mode:
+                pos_trim[:] = 0.0
+            elif ax_now > spec.cavity_depth - 0.001 or (uw.clearance_mm <= 0.15 and ax_now > 0.002):
                 lat_err = (sock_floor + ax_now * sock_z) - plug_p
                 gain = 0.025 if ax_now <= spec.cavity_depth - 0.001 else 0.03
                 pos_trim = np.clip(pos_trim + gain * lat_err, -0.025, 0.025)
             else:
                 ax_err = insert_ax_cmd - ax_now
                 pos_trim = np.clip(pos_trim + 0.02 * ax_err * sock_z, -0.025, 0.025)
-            if (ax_now < 0.002 and phase_t > 1.0 * time_scale) or phase_t > 3.5 * time_scale:
+            if (not fail_mode and ax_now < 0.002 and phase_t > 1.0 * time_scale) or phase_t > 3.5 * time_scale:
                 phase, phase_t = "RELEASE", 0.0
         elif phase == "RELEASE":
-            tp = sock_floor + spec.grasp_z * sock_z
-            tR = R_sock_pinch
+            tp = sock_floor + spec.grasp_z * sock_z + fail_offset
+            tR = R_insert_pinch
             gc = GRIPPER_OPEN
             if phase_t > 0.8 * time_scale:
                 phase, phase_t = "RETRACT", 0.0
         else:
-            tp = sock_floor + (spec.grasp_z + 0.065) * sock_z
-            tR = R_sock_pinch
+            tp = sock_floor + (spec.grasp_z + 0.065) * sock_z + fail_offset
+            tR = R_insert_pinch
             gc = GRIPPER_OPEN
             pos_trim[:] = 0.0
 
@@ -346,6 +377,8 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--record", type=Path, default=None)
     parser.add_argument("--record-gif", type=Path, default=None)
+    parser.add_argument("--misalign-mm", type=float, default=0.0, help="Intentional XY misalignment (mm) to inspect rim collision/blocking")
+    parser.add_argument("--random-insert", action="store_true", help="Apply random XY+yaw insertion misalignment to inspect socket collision blocking")
     args = parser.parse_args()
 
     ok, _, _, _ = run_demo(
@@ -355,8 +388,10 @@ def main() -> None:
         seed=args.seed,
         record_path=args.record,
         record_gif_path=args.record_gif,
+        misalign_mm=args.misalign_mm,
+        random_insert=args.random_insert,
     )
-    if not ok:
+    if not ok and not args.random_insert and args.misalign_mm <= 0.0:
         raise SystemExit(1)
 
 
