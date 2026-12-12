@@ -41,9 +41,12 @@ Q_ARM_MAX: np.ndarray = np.array(
     [3.14159, 3.66519, 3.14159, 1.5708, 1.5708, 2.0944], dtype=np.float32
 )
 
-# Policy action scale (rad) around Q_ARM_HOME.
+# Policy action scale (rad) around Q_ARM_HOME and per-step delta scale around q_arm.
 ARM_ACTION_SCALE: np.ndarray = np.array(
     [0.80, 1.25, 1.10, 0.85, 0.85, 1.50], dtype=np.float32
+)
+ARM_DELTA_SCALE: np.ndarray = np.array(
+    [0.25, 0.25, 0.25, 0.25, 0.25, 0.35], dtype=np.float32
 )
 
 # Damiao motor PD gains & torque limits matching yam_linear_4310.xml.
@@ -51,9 +54,9 @@ ARM_STIFFNESS: Tuple[float, ...] = (80.0, 80.0, 80.0, 40.0, 10.0, 10.0)
 ARM_DAMPING: Tuple[float, ...] = (5.0, 5.0, 5.0, 1.5, 1.5, 1.5)
 ARM_FORCE_LIMIT: Tuple[float, ...] = (28.0, 28.0, 28.0, 10.0, 10.0, 10.0)
 
-# linear_4310 rail travel: -0.005 squeezes closed, 0.040 open (max 0.0475 m per side).
+# linear_4310 rail travel: -0.005 squeezes closed, 0.025 open (~53 mm pad gap, ~3x handle width).
 GRIPPER_CLOSED: float = -0.005
-GRIPPER_OPEN: float = 0.040
+GRIPPER_OPEN: float = 0.025
 GRIPPER_MID: float = 0.5 * (GRIPPER_CLOSED + GRIPPER_OPEN)
 GRIPPER_HALF_SPAN: float = 0.5 * (GRIPPER_OPEN - GRIPPER_CLOSED)
 
@@ -244,21 +247,26 @@ class LowPassFilterTorch:
         return self.state
 
 
-def action_to_raw_target_torch(action: torch.Tensor) -> torch.Tensor:
+def action_to_raw_target_torch(
+    action: torch.Tensor,
+    q_arm: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Map normalized 7-dim policy action in [-1, 1] to raw joint+gripper target."""
     act = torch.clamp(action, -1.0, 1.0)
     device = act.device
-    q_home = torch.as_tensor(Q_ARM_HOME, dtype=torch.float32, device=device)
     q_min = torch.as_tensor(Q_ARM_MIN, dtype=torch.float32, device=device)
     q_max = torch.as_tensor(Q_ARM_MAX, dtype=torch.float32, device=device)
-    scale = torch.as_tensor(ARM_ACTION_SCALE, dtype=torch.float32, device=device)
+    if q_arm is not None:
+        delta_scale = torch.as_tensor(ARM_DELTA_SCALE, dtype=torch.float32, device=device)
+        arm_target = torch.clamp(q_arm + act[:, :NUM_ARM_JOINTS] * delta_scale, q_min, q_max)
+    else:
+        q_home = torch.as_tensor(Q_ARM_HOME, dtype=torch.float32, device=device)
+        scale = torch.as_tensor(ARM_ACTION_SCALE, dtype=torch.float32, device=device)
+        arm_target = torch.clamp(q_home + act[:, :NUM_ARM_JOINTS] * scale, q_min, q_max)
 
-    arm_target = torch.clamp(q_home + act[:, :NUM_ARM_JOINTS] * scale, q_min, q_max)
-    grip_target = torch.clamp(
-        GRIPPER_MID + act[:, NUM_ARM_JOINTS : NUM_ARM_JOINTS + 1] * GRIPPER_HALF_SPAN,
-        GRIPPER_CLOSED,
-        GRIPPER_OPEN,
-    )
+    # Smooth ramp where grip_act <= -0.1 firmly commands GRIPPER_CLOSED (-0.005).
+    grip_t = torch.clamp((act[:, NUM_ARM_JOINTS : NUM_ARM_JOINTS + 1] + 0.1) / 1.1, 0.0, 1.0)
+    grip_target = GRIPPER_CLOSED + grip_t * (GRIPPER_OPEN - GRIPPER_CLOSED)
     return torch.cat([arm_target, grip_target], dim=-1)
 
 

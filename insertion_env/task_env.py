@@ -130,9 +130,9 @@ class YamConnectorInsertionEnv(BaseEnv):
                 enable_friction_every_iteration=True,
             ),
             gpu_memory_config=GPUMemoryConfig(
-                found_lost_pairs_capacity=2**23,
-                max_rigid_contact_count=2**21,
-                max_rigid_patch_count=2**19,
+                found_lost_pairs_capacity=2**24,
+                max_rigid_contact_count=2**22,
+                max_rigid_patch_count=2**20,
             ),
         )
 
@@ -320,11 +320,14 @@ class YamConnectorInsertionEnv(BaseEnv):
 
             q_home = torch.as_tensor(Q_ARM_HOME, dtype=torch.float32, device=self.device).unsqueeze(0).expand(b, -1)
             q_pre = torch.tensor(
-                [[0.24, 1.38, 1.28, -1.08, 0.0, 0.24]], dtype=torch.float32
+                [[0.2378, 1.8448, 1.4206, -1.1464, 0.0, 0.2379]],
+                dtype=torch.float32,
+                device=self.device,
             ).expand(b, -1)
             q_arm = torch.where(is_pre.unsqueeze(-1), q_pre, q_home)
 
-            grip_pre = torch.full((b, 2), 0.5 * self.conn_spec.handle_y, dtype=torch.float32)
+            grip_pre_val = max(GRIPPER_CLOSED, 0.5 * (self.conn_spec.handle_y - 0.0034) - 0.001)
+            grip_pre = torch.full((b, 2), grip_pre_val, dtype=torch.float32)
             grip_open = torch.full((b, 2), GRIPPER_OPEN, dtype=torch.float32)
             q_grip = torch.where(is_pre.unsqueeze(-1), grip_pre, grip_open)
 
@@ -339,10 +342,10 @@ class YamConnectorInsertionEnv(BaseEnv):
                 self.scene.px.gpu_update_articulation_kinematics()
                 self.scene._gpu_fetch_all()
 
-            # For pre-grasped curriculum episodes, place plug cleanly inside pinch_site.
+            # For pre-grasped curriculum episodes, place plug cleanly inside pinch_site above socket.
             pinch_p = self.agent.pinch_pose.p[env_idx]
             pre_p = pinch_p - torch.tensor([[0.0, 0.0, self.conn_spec.grasp_z]], dtype=torch.float32)
-            pre_q = _euler_xyz_to_quat_wxyz(torch.zeros(b), torch.zeros(b), q_arm[:, 5])
+            pre_q = _euler_xyz_to_quat_wxyz(torch.zeros(b), torch.zeros(b), torch.zeros(b))
             plug_p = torch.where(is_pre.unsqueeze(-1), pre_p, torch.stack([px, py, torch.full((b,), 0.0005)], dim=-1))
             plug_q = torch.where(is_pre.unsqueeze(-1), pre_q, pquat)
             self.plug.set_pose(Pose.create_from_pq(p=plug_p, q=plug_q))
@@ -351,7 +354,7 @@ class YamConnectorInsertionEnv(BaseEnv):
 
             ctrl_grip = torch.where(
                 is_pre.unsqueeze(-1),
-                torch.full((b, 1), GRIPPER_CLOSED + 0.005),
+                torch.full((b, 1), GRIPPER_CLOSED),
                 torch.full((b, 1), GRIPPER_OPEN),
             )
             init_ctrl = torch.cat([q_arm, ctrl_grip], dim=-1)
@@ -370,7 +373,8 @@ class YamConnectorInsertionEnv(BaseEnv):
             raw_act = raw_act.unsqueeze(0)
         raw_act = torch.clamp(raw_act, -1.0, 1.0)
         self.last_action = raw_act
-        u_raw = action_to_raw_target_torch(raw_act)
+        q_arm = self.agent.robot.get_qpos()[:, :NUM_ARM_JOINTS]
+        u_raw = action_to_raw_target_torch(raw_act, q_arm=q_arm)
         u_filt = self.lpf.step(u_raw)
         return super().step(u_filt)
 
@@ -437,6 +441,7 @@ class YamConnectorInsertionEnv(BaseEnv):
             depth_frac=depth_frac,
             insert_depth_mm=insert_depth_mm,
             pinch_dist=pinch_dist,
+            pad_gap=pad_gap,
             is_grasped=is_grasped,
             contact_f=contact_f,
             contact_norm=contact_norm,
@@ -538,44 +543,48 @@ class YamConnectorInsertionEnv(BaseEnv):
         g = self._compute_geometry()
         grasped_f = g["is_grasped"].float()
 
-        # 1. Reach & top-down wrist orientation.
-        r_reach = 1.5 * torch.exp(-g["pinch_dist"] / 0.08) * torch.where(g["is_grasped"], 0.25, 1.0)
+        # 1. Reach & top-down wrist orientation (continuous with no drop at grasp).
+        r_reach = 2.0 * (1.0 - torch.tanh(5.0 * g["pinch_dist"]))
         pinch_z = _quat_rotate_vec(
             g["pinch_q"], torch.tensor([[0.0, 0.0, 1.0]], device=self.device).expand(self.num_envs, -1)
         )
         r_approach = 0.5 * 0.5 * (1.0 - pinch_z[:, 2])
 
-        # 2. Grasp & lift off table.
+        # 2. Gripper closing shaping near plug handle + grasp bonus.
+        close_gate = (g["pinch_dist"] < 0.030).float()
+        r_close = 1.5 * close_gate * (1.0 - torch.tanh(40.0 * torch.abs(g["pad_gap"] - self.conn_spec.handle_y)))
         r_grasp = 2.0 * grasped_f
-        lift_frac = torch.clamp((g["plug_p"][:, 2] - 0.002) / 0.055, 0.0, 1.0)
-        r_lift = 2.5 * grasped_f * lift_frac
 
-        # 3. 4-keypoint alignment (coarse + fine).
+        # 3. Lift & 4-keypoint mating alignment (gated on grasp or socket proximity).
+        lift_frac = torch.clamp((g["plug_p"][:, 2] - 0.002) / 0.045, 0.0, 1.0)
+        r_lift = 2.0 * grasped_f * lift_frac
         near_sock = torch.linalg.norm(g["plug_p"] - g["sock_entry_p"], dim=-1) < 0.10
-        carry_gate = torch.where(g["is_grasped"] | near_sock, 1.0, 0.15)
+        carry_gate = torch.where(g["is_grasped"] | near_sock, 1.0, 0.0)
         r_align = carry_gate * (
-            3.0 * torch.exp(-g["kp_dist"] / 0.05) + 4.0 * torch.exp(-g["kp_dist"] / 0.012)
+            4.0 * (1.0 - torch.tanh(5.0 * g["kp_dist"]))
+            + 4.0 * (1.0 - torch.tanh(30.0 * g["kp_dist"]))
         )
 
         # 4. Alignment-gated insertion depth.
         aligned = (g["radial_err"] < 0.008) & (g["axis_cos"] > 0.94)
-        r_insert = 6.0 * torch.where(aligned, g["depth_frac"], torch.zeros_like(g["depth_frac"]))
+        r_insert = torch.where(
+            aligned,
+            8.0 * g["depth_frac"] + 4.0 * (1.0 - torch.tanh(80.0 * g["kp_dist"])),
+            torch.zeros_like(g["depth_frac"]),
+        )
 
         # 5. Seated success bonus.
         r_success = 15.0 * g["is_success"].float()
 
-        # 6. Contact force jamming penalty (sim-only reward shaping; no F/T sensor needed at deploy).
-        excess_force = torch.clamp(g["contact_norm"] - 12.0, min=0.0)
-        r_force_pen = -0.08 * excess_force
-
-        # 7. Smoothness & drop penalties.
+        # 6. Gentle sim-only jamming force, velocity smoothness & tipped-plug penalties.
+        r_force_pen = -0.05 * torch.clamp(g["contact_norm"] - 15.0, min=0.0)
         dq = self.agent.robot.get_qvel()[:, :NUM_ARM_JOINTS]
         r_smooth = -2e-4 * (dq * dq).sum(dim=-1)
-        r_drop = -2.0 * (g["plug_z"][:, 2] < 0.45).float()
+        r_drop = -0.25 * (g["plug_z"][:, 2] < 0.45).float()
 
-        return r_reach + r_approach + r_grasp + r_lift + r_align + r_insert + r_success + r_force_pen + r_smooth + r_drop
+        return r_reach + r_approach + r_close + r_grasp + r_lift + r_align + r_insert + r_success + r_force_pen + r_smooth + r_drop
 
     def compute_normalized_dense_reward(
         self, obs: Any, action: torch.Tensor, info: Dict[str, Any]
     ) -> torch.Tensor:
-        return self.compute_dense_reward(obs, action, info) / 25.0
+        return self.compute_dense_reward(obs, action, info) / 5.0

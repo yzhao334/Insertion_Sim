@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from insertion_env.config import (
     ARM_ACTION_SCALE,
+    ARM_DELTA_SCALE,
     ARM_JOINT_NAMES,
     CONNECTOR_SPECS,
     CTRL_DT,
@@ -34,6 +35,7 @@ def register_all() -> None:
 
 __all__ = [
     "ARM_ACTION_SCALE",
+    "ARM_DELTA_SCALE",
     "ARM_JOINT_NAMES",
     "CONNECTOR_SPECS",
     "CTRL_DT",

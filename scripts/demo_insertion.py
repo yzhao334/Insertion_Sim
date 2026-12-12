@@ -21,16 +21,15 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from insertion_env import (
-    ARM_ACTION_SCALE,
+    ARM_DELTA_SCALE,
     CONNECTOR_SPECS,
     CTRL_DT,
     GRIPPER_CLOSED,
     GRIPPER_OPEN,
     NUM_ACTIONS,
-    Q_ARM_HOME,
     register_all,
 )
-from insertion_env.config import GRIPPER_HALF_SPAN, GRIPPER_MID, Q_ARM_MAX, Q_ARM_MIN
+from insertion_env.config import Q_ARM_HOME, Q_ARM_MAX, Q_ARM_MIN
 
 
 def _has_vulkan() -> bool:
@@ -149,9 +148,10 @@ def compose_video_frame(
     return np.asarray(canvas)
 
 
-def q_to_norm_action(q_arm: np.ndarray, grip_target: float) -> np.ndarray:
-    arm_act = np.clip((q_arm - Q_ARM_HOME) / ARM_ACTION_SCALE, -1.0, 1.0)
-    grip_act = np.clip((grip_target - GRIPPER_MID) / GRIPPER_HALF_SPAN, -1.0, 1.0)
+def q_to_norm_action(q_goal: np.ndarray, q_arm_now: np.ndarray, grip_target: float) -> np.ndarray:
+    arm_act = np.clip((q_goal - q_arm_now) / ARM_DELTA_SCALE, -1.0, 1.0)
+    grip_t = float(np.clip((grip_target - GRIPPER_CLOSED) / (GRIPPER_OPEN - GRIPPER_CLOSED), 0.0, 1.0))
+    grip_act = -1.0 if grip_t <= 0.0 else float(np.clip(1.1 * grip_t - 0.1, -1.0, 1.0))
     return np.concatenate([arm_act, [grip_act]]).astype(np.float32)
 
 
@@ -273,8 +273,8 @@ def run_demo(
             tp = des_plug + spec.grasp_z * sock_z
             tR = R_insert_pinch
             gc = GRIPPER_CLOSED
-            if phase_t > 0.3 * time_scale:
-                pos_trim = np.clip(pos_trim + 0.07 * (des_plug - plug_p), -0.025, 0.025)
+            if rad_now < 0.015 and phase_t > 0.3 * time_scale:
+                pos_trim = np.clip(pos_trim + 0.05 * (des_plug - plug_p), -0.025, 0.025)
             rad_tol = 0.0020 if fail_mode else min(0.0008, max(0.00004, 0.6 * uw.clearance_mm * 1e-3))
             err_xy = float(np.linalg.norm(des_plug - plug_p))
             ready = (err_xy < rad_tol) if fail_mode else (rad_now < rad_tol and abs(ax_now - (spec.cavity_depth + 0.008)) < 0.005)
@@ -322,7 +322,7 @@ def run_demo(
             pos_trim[:] = 0.0
 
         q_goal = ik.solve(q_arm_now, tp + pos_trim, tR)
-        act = q_to_norm_action(q_goal, gc)
+        act = q_to_norm_action(q_goal, q_arm_now, gc)
         obs, rew, term, trunc, info = env.step(torch.from_numpy(act).unsqueeze(0))
         phase_t += CTRL_DT
 
