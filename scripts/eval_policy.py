@@ -63,6 +63,7 @@ def evaluate(
     episodes: int,
     seed: int,
     record: Optional[Path],
+    pre_grasped: bool = False,
 ) -> None:
     register_all()
     if policy_arg == "scripted":
@@ -103,7 +104,7 @@ def evaluate(
             teacher.load_state_dict(ckpt["actor_state_dict"])
             teacher.eval()
             obs_mean = torch.as_tensor(ckpt["obs_mean"], dtype=torch.float32)
-            obs_std = torch.clamp(torch.as_tensor(ckpt["obs_std"], dtype=torch.float32), min=1e-6)
+            obs_std = torch.clamp(torch.as_tensor(ckpt["obs_std"], dtype=torch.float32), min=1e-2)
 
     want_vis = is_vision or (record is not None)
     want_depth = is_vision and student is not None and student.wrist_in_channels == 4
@@ -125,7 +126,7 @@ def evaluate(
         connector_type=connector_type,
         clearance_mm=clearance_mm,
         lpf_cutoff_range=(lpf_cutoff, lpf_cutoff),
-        mixed_reset_prob=0.0,
+        mixed_reset_prob=1.0 if pre_grasped else 0.0,
     )
     uw = env.unwrapped
     rng = np.random.default_rng(seed)
@@ -159,7 +160,7 @@ def evaluate(
                 assert teacher is not None and obs_mean is not None and obs_std is not None
                 with torch.no_grad():
                     state_vec = uw.get_teacher_state().float()
-                    act = teacher((state_vec - obs_mean) / obs_std)
+                    act = teacher(torch.clamp((state_vec - obs_mean) / obs_std, -10.0, 10.0))
 
             obs, _, _, _, _ = env.step(act)
             ev = uw.evaluate()
@@ -201,6 +202,11 @@ def main() -> None:
     parser.add_argument("--episodes", type=int, default=5)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--record", type=Path, default=None)
+    parser.add_argument(
+        "--pre-grasped",
+        action="store_true",
+        help="Start episodes pre-grasped above the socket (Stage-1 curriculum mode).",
+    )
     args = parser.parse_args()
 
     evaluate(
@@ -211,6 +217,7 @@ def main() -> None:
         episodes=args.episodes,
         seed=args.seed,
         record=args.record,
+        pre_grasped=args.pre_grasped,
     )
 
 

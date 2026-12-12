@@ -32,7 +32,7 @@ ManiSkill3 (SAPIEN / PhysX 5) simulation and 2-stage RL + Vision DAgger pipeline
    - Discrete 1st-order LPF at `50 Hz`: $\alpha = 1 - \exp(-2\pi f_c \Delta t)$, $u_{\text{filt}}[k] = (1 - \alpha) u_{\text{filt}}[k-1] + \alpha u_{\text{raw}}[k]$.
    - No external wrist F/T sensor is assumed at deployment: the policy observes `u_filt`, `u_filt - q_arm` (contact/jamming proxy), and Damiao motor joint torques (`tau_arm`). Simulator `get_pairwise_contact_forces(plug, socket)` is used in Stage-1 RL reward shaping and Teacher critic/privileged state.
 4. **2-Stage Colab T4 Training Pipeline (`notebooks/`)**
-   - **Stage 1 (`notebooks/train_teacher_ppo.ipynb`):** Vectorized PyTorch PPO (`1,024` envs on T4 / `2,048` on L4, `NUM_STEPS=32`, `UPDATE_EPOCHS=8`) with a 4-stage insertion-first curriculum (`mixed_reset_prob`: `1.00 -> 0.40 -> 0.25 -> 0.10`, `clearance`: `0.4 -> 0.4 -> 0.2 -> 0.1 mm`; `0.2 -> 0.2 -> 0.1 -> 0.05 mm` for `usbc`), compliant delta-around-`q_arm` LPF control, 4-keypoint mating reward, alignment-gated insertion depth, Drive auto-resume (`teacher_latest.pt`), and `AUTO_DISCONNECT`.
+   - **Stage 1 (`notebooks/train_teacher_ppo.ipynb`):** Vectorized PyTorch PPO (`1,024` envs on T4 / `2,048` on L4, `NUM_STEPS=32`, `UPDATE_EPOCHS=8`, `GAMMA=0.95`, separate actor/critic Adam optimizers with independent gradient clipping, `RunningNorm` std floor `1e-2`) with a 4-stage insertion-first curriculum (`mixed_reset_prob`: `1.00 -> 0.40 -> 0.25 -> 0.10`, `clearance`: `0.4 -> 0.4 -> 0.2 -> 0.1 mm`; `0.2 -> 0.2 -> 0.1 -> 0.05 mm` for `usbc`), compliant delta-around-`q_arm` LPF control, 4-keypoint mating reward, alignment-gated insertion depth, Drive auto-resume (`teacher_latest.pt`), and `AUTO_DISCONNECT`.
    - **Stage 2 (`notebooks/train_vision_student.ipynb`):** GPU-batched DAgger (`32` envs on T4) distilling into an ImageNet-pretrained **ResNet-18 + SpatialSoftmax** policy fusing `wrist_cam` (**3-ch RGB** default via `USE_WRIST_DEPTH = False`, optional 4-ch RGB-D), `global_cam` (**3-ch RGB**, 128×128), and 49-dim proprioception, with auxiliary 6D relative pose supervision.
 
 ---
@@ -59,7 +59,7 @@ ManiSkill3 (SAPIEN / PhysX 5) simulation and 2-stage RL + Vision DAgger pipeline
 Instead of brittle end-to-end RL directly from raw images, training uses a **2-stage Teacher–Student pipeline** with **dual curricula** and **multi-stage dense reward shaping**:
 
 ### Stage 1 — Privileged Teacher RL (`notebooks/train_teacher_ppo.ipynb`)
-Vectorized PyTorch **PPO + GAE** (`1,024` parallel GPU envs on T4 / `2,048` on L4, headless `render_backend="none"`, `NUM_STEPS=32`, `UPDATE_EPOCHS=8`, `NUM_MINIBATCHES=32`, `ENT_COEF=0.0`, `TARGET_KL=0.2`, unbiased linear actor mean, orthogonal init, LR annealing, value clipping, `final_observation` truncation bootstrapping) trained on the 101-dim privileged state (`q`, `dq`, `u_filt`, `u_filt - q`, Damiao motor torques, true plug/socket poses, 4-corner keypoint deltas, and simulator contact force) with **compliant delta-around-`q_arm` LPF targets**:
+Vectorized PyTorch **PPO + GAE** (`1,024` parallel GPU envs on T4 / `2,048` on L4, headless `render_backend="none"`, `NUM_STEPS=32`, `UPDATE_EPOCHS=8`, `NUM_MINIBATCHES=32`, `GAMMA=0.95`, `GAE_LAMBDA=0.95`, `ENT_COEF=0.0`, `TARGET_KL=0.2`, unbiased linear actor mean, orthogonal init, separate `actor_opt` (`3e-4 -> 5e-5`, grad clip `0.5`) and `critic_opt` (`1e-3 -> 2e-4`, unclipped MSE value loss, grad clip `1.0`), `RunningNorm` std floor `1e-2`, `final_observation` truncation bootstrapping) trained on the 101-dim privileged state (`q`, `dq`, `u_filt`, `u_filt - q`, Damiao motor torques, true plug/socket poses, 4-corner keypoint deltas, and simulator contact force) with **compliant delta-around-`q_arm` LPF targets**:
 
 1. **4-Stage Insertion-First & Clearance Curriculum (`CLEARANCE_STAGES_MM` & `MIXED_RESET_PROBS`):**
    - Total training (`32M` steps across `STAGE_FRACS = [0.20, 0.30, 0.25, 0.25]`) starts with `100%` pre-grasped episodes (`0.40 mm`) so PPO first masters compliant randomized-socket insertion, then introduces full table pick-and-insert and tightens clearance (`[0.40, 0.40, 0.20, 0.10] mm` for `rj45`/`molex`, `[0.20, 0.20, 0.10, 0.05] mm` for `usbc`).
@@ -70,9 +70,9 @@ Vectorized PyTorch **PPO + GAE** (`1,024` parallel GPU envs on T4 / `2,048` on L
 3. **Dense Multi-Stage Reward (`insertion_env/task_env.py`):**
    - **Reach & Top-Down Approach (`r_reach + r_approach`):** Continuous `1 - tanh(...)` attraction onto the connector handle top-down.
    - **Gripper Closing & Grasp (`r_close + r_grasp`):** Shapes pad gap onto `handle_y` when within `30 mm`, plus grasped bonus.
-   - **Lift & 4-Keypoint Mating Alignment (`r_lift + r_align`):** Rewards lifting clear of the table and coarse/fine `tanh` alignment over 4 plug-tip and cavity corners.
-   - **Alignment-Gated Insertion Depth (`r_insert`):** Rewards axial insertion depth **only** when radial error `< 8 mm` and axis cosine `> 0.94`.
-   - **Seated Success & Gentle Penalties:** `+15.0` seated bonus, mild `-0.05 * max(0, ||F_contact|| - 15 N)` sim-only jamming penalty, velocity smoothness, and mild tipped-plug penalty.
+   - **Lift & Decoupled Hover Pre-Alignment (`r_lift + r_align`):** Rewards lifting clear of the table and decouples radial XY alignment + tilt/keyed-yaw orientation (`r_xy + r_ori`) from smooth alignment-gated target height `h_target` (`cavity_depth + 12 mm` when misaligned, `0` when aligned), preventing side-of-socket plunging.
+   - **Alignment-Gated Insertion Depth (`r_insert`):** Rewards axial insertion depth + ultra-fine `150.0` keypoint `tanh` **only** when radial error `< 8 mm`, axis cosine `> 0.94`, and `yaw_match > 0.90`.
+   - **Seated Success & Gentle Penalties:** `+25.0` seated bonus (`/ 25.0` normalized scaling), `-1.0` side-plunge penalty (`radial_err > 8 mm` & below rim), mild `-0.05 * max(0, ||F_contact|| - 15 N)` sim-only jamming penalty, velocity smoothness, and mild tipped-plug penalty.
 
 ### Stage 2 — Dual-Camera Vision Student via DAgger (`notebooks/train_vision_student.ipynb`)
 Distills the frozen Stage-1 Teacher into the deployable **ResNet-18 + SpatialSoftmax** policy (`wrist_cam` 3-ch RGB default, `global_cam` 3-ch RGB, and 49-dim proprioception — no wrist F/T sensor) over **4 GPU-batched DAgger rounds** (`beta: 1.0 -> 0.7 -> 0.49 -> 0.343`):
@@ -82,8 +82,8 @@ Distills the frozen Stage-1 Teacher into the deployable **ResNet-18 + SpatialSof
 
 ## Google Colab Training Guide (Stage 1 Teacher -> Stage 2 Vision Student)
 
-1. **Stage 1 (Teacher RL on T4/L4 GPU):** Open [`notebooks/train_teacher_ppo.ipynb`](https://colab.research.google.com/github/yzhao334/Insertion_Sim/blob/main/notebooks/train_teacher_ppo.ipynb) in Google Colab (`Runtime -> Change runtime type -> T4 GPU`), mount Google Drive, and click **Runtime -> Run all**. Checkpoints (`teacher_latest.pt`, `teacher_best.pt`) and `metrics.csv` auto-save every `10` updates to `MyDrive/insertion_sim_runs/yam_rj45_teacher_v3/` so disconnected runs automatically resume where they left off, and `AUTO_DISCONNECT = True` frees the GPU on completion.
-2. **Stage 2 (Vision Student DAgger):** Once `teacher_best.pt` is saved in Drive, open [`notebooks/train_vision_student.ipynb`](https://colab.research.google.com/github/yzhao334/Insertion_Sim/blob/main/notebooks/train_vision_student.ipynb) on a T4 GPU and click **Runtime -> Run all** to distill the dual-camera `ResNet-18 + SpatialSoftmax` student to `yam_rj45_vision_student_v3/student_best.pt`.
+1. **Stage 1 (Teacher RL on T4/L4 GPU):** Open [`notebooks/train_teacher_ppo.ipynb`](https://colab.research.google.com/github/yzhao334/Insertion_Sim/blob/main/notebooks/train_teacher_ppo.ipynb) in Google Colab (`Runtime -> Change runtime type -> T4 GPU`), mount Google Drive, and click **Runtime -> Run all**. Checkpoints (`teacher_latest.pt`, `teacher_best.pt`) and `metrics.csv` auto-save every `10` updates to `MyDrive/insertion_sim_runs/yam_rj45_teacher_v4/` so disconnected runs automatically resume where they left off, and `AUTO_DISCONNECT = True` frees the GPU on completion.
+2. **Stage 2 (Vision Student DAgger):** Once `teacher_best.pt` is saved in Drive, open [`notebooks/train_vision_student.ipynb`](https://colab.research.google.com/github/yzhao334/Insertion_Sim/blob/main/notebooks/train_vision_student.ipynb) on a T4 GPU and click **Runtime -> Run all** to distill the dual-camera `ResNet-18 + SpatialSoftmax` student to `yam_rj45_vision_student_v4/student_best.pt`.
 3. **Local Evaluation:** Download `teacher_best.pt` or `student_best.pt` into `checkpoints/` and run `scripts/eval_policy.py` with `--record outputs/eval.mp4`.
 
 ---
@@ -119,7 +119,8 @@ uv run python scripts/demo_insertion.py --connector rj45 --clearance-mm 0.10 --r
 uv run python scripts/demo_insertion.py --connector rj45 --clearance-mm 0.10 --misalign-mm 2.5 --record outputs/demo_misalign.mp4
 uv run python scripts/eval_policy.py --policy random --connector rj45 --episodes 1 --record outputs/eval_random.mp4
 
-# 5. Evaluate trained Stage-1 Teacher or Stage-2 Vision Student checkpoints
+# 5. Evaluate trained Stage-1 Teacher (add --pre-grasped during Stage-1 testing) or Stage-2 Vision Student checkpoints
+uv run python scripts/eval_policy.py --policy checkpoints/teacher_best.pt --connector rj45 --clearance-mm 0.40 --pre-grasped --episodes 10 --record outputs/eval_stage1.mp4
 uv run python scripts/eval_policy.py --policy checkpoints/teacher_best.pt --connector rj45 --episodes 10
 uv run python scripts/eval_policy.py --policy checkpoints/student_best.pt --connector rj45 --episodes 10 --record outputs/eval.mp4
 ```

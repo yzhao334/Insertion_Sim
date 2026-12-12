@@ -46,7 +46,7 @@ ARM_ACTION_SCALE: np.ndarray = np.array(
     [0.80, 1.25, 1.10, 0.85, 0.85, 1.50], dtype=np.float32
 )
 ARM_DELTA_SCALE: np.ndarray = np.array(
-    [0.25, 0.25, 0.25, 0.25, 0.25, 0.35], dtype=np.float32
+    [0.15, 0.15, 0.15, 0.18, 0.18, 0.25], dtype=np.float32
 )
 
 # Damiao motor PD gains & torque limits matching yam_linear_4310.xml.
@@ -264,8 +264,8 @@ def action_to_raw_target_torch(
         scale = torch.as_tensor(ARM_ACTION_SCALE, dtype=torch.float32, device=device)
         arm_target = torch.clamp(q_home + act[:, :NUM_ARM_JOINTS] * scale, q_min, q_max)
 
-    # Smooth ramp where grip_act <= -0.1 firmly commands GRIPPER_CLOSED (-0.005).
-    grip_t = torch.clamp((act[:, NUM_ARM_JOINTS : NUM_ARM_JOINTS + 1] + 0.1) / 1.1, 0.0, 1.0)
+    # Smooth ramp where grip_act <= 0.25 firmly commands GRIPPER_CLOSED (-0.005).
+    grip_t = torch.clamp((act[:, NUM_ARM_JOINTS : NUM_ARM_JOINTS + 1] - 0.25) / 0.75, 0.0, 1.0)
     grip_target = GRIPPER_CLOSED + grip_t * (GRIPPER_OPEN - GRIPPER_CLOSED)
     return torch.cat([arm_target, grip_target], dim=-1)
 
