@@ -79,6 +79,14 @@ Vectorized PyTorch **PPO + GAE** (`1,024` parallel GPU envs on T4 / `2,048` on L
 Distills the frozen Stage-1 Teacher into the deployable **ResNet-18 + SpatialSoftmax** policy (`wrist_cam` 3-ch RGB default, `global_cam` 3-ch RGB, and 49-dim proprioception — no wrist F/T sensor) over **4 GPU-batched DAgger rounds** (`beta: 1.0 -> 0.7 -> 0.49 -> 0.343`):
 - Trains with PyTorch AMP FP16 using **Teacher action MSE + `0.25 *` 6D relative socket-to-plug pose auxiliary loss** and mild brightness jitter (`0.9–1.1×`).
 
+### Design Rationale
+1. **Why RL Teacher -> DAgger Instead of Direct Scripted-IK Imitation:**
+   - Rigid IK (`scripts/demo_insertion.py`) jams at `0.10 mm` (`depth = 1.2 / 14.0 mm`) under `0.5–1.0 Hz` LPF lag and cannot generate reactive recovery actions when the vision student drifts into off-nominal contact states during DAgger.
+   - An RL Teacher learns closed-loop compliant insertion and error recovery across the perturbed state space, whereas scripted trajectories remain useful only for coarse free-space reaching or optional warm-starting.
+2. **Vision Student Perception & Temporal Memory:**
+   - **No explicit stage flags:** Dual cameras (`global_cam` + `wrist_cam`) together with 49-dim proprioception (`grip_norm`, `dq_arm`, `lpf_arm - q_arm`, `tau_arm`) implicitly indicate task phase without brittle discrete stage switches.
+   - **Short temporal memory upgrade path:** While the baseline runs single-frame ResNet-18 + SpatialSoftmax, stacking the last 6–8 steps of 49-dim proprioception (or adding a lightweight 1-layer GRU before the action head) is the planned low-cost upgrade if tight `0.10 / 0.05 mm` vision rollouts face wrist-camera occlusion during seating or need clearer rim-jam detection without an external wrist F/T sensor.
+
 ---
 
 ## Google Colab Training Guide (Stage 1 Teacher -> Stage 2 Vision Student)
