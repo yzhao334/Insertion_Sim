@@ -80,6 +80,7 @@ class YamConnectorInsertionEnv(BaseEnv):
         lpf_cutoff_range: Tuple[float, float] = (0.5, 1.0),
         task_mode: str = "pick_and_insert",
         mixed_reset_prob: float = 0.35,
+        hover_reset_prob: float = 0.0,
         socket_xy_range: float = 0.035,
         socket_yaw_deg: float = 25.0,
         socket_tilt_deg: float = 0.0,
@@ -98,6 +99,7 @@ class YamConnectorInsertionEnv(BaseEnv):
         self.lpf_cutoff_range = tuple(float(x) for x in lpf_cutoff_range)
         self.task_mode = task_mode
         self.mixed_reset_prob = float(mixed_reset_prob)
+        self.hover_reset_prob = float(hover_reset_prob)
         self.socket_xy_range = float(socket_xy_range)
         self.socket_yaw_deg = float(socket_yaw_deg)
         self.socket_tilt_deg = float(socket_tilt_deg)
@@ -315,16 +317,24 @@ class YamConnectorInsertionEnv(BaseEnv):
 
             if self.task_mode == "insert":
                 is_pre = torch.ones(b, dtype=torch.bool)
+                is_hover = torch.zeros(b, dtype=torch.bool)
             else:
-                is_pre = torch.rand(b) < self.mixed_reset_prob
+                u = torch.rand(b)
+                is_pre = u < self.mixed_reset_prob
+                is_hover = (~is_pre) & (u < self.mixed_reset_prob + self.hover_reset_prob)
 
             q_home = torch.as_tensor(Q_ARM_HOME, dtype=torch.float32, device=self.device).unsqueeze(0).expand(b, -1)
+            q_hover_plug = torch.tensor(
+                [[-0.2783, 1.6651, 1.2060, -1.1114, 0.0, -0.2783]],
+                dtype=torch.float32,
+                device=self.device,
+            ).expand(b, -1)
             q_pre = torch.tensor(
                 [[0.2378, 1.8448, 1.4206, -1.1464, 0.0, 0.2379]],
                 dtype=torch.float32,
                 device=self.device,
             ).expand(b, -1)
-            q_arm = torch.where(is_pre.unsqueeze(-1), q_pre, q_home)
+            q_arm = torch.where(is_pre.unsqueeze(-1), q_pre, torch.where(is_hover.unsqueeze(-1), q_hover_plug, q_home))
 
             grip_pre_val = max(GRIPPER_CLOSED, 0.5 * (self.conn_spec.handle_y - 0.0034) - 0.001)
             grip_pre = torch.full((b, 2), grip_pre_val, dtype=torch.float32)
@@ -548,30 +558,30 @@ class YamConnectorInsertionEnv(BaseEnv):
         g = self._compute_geometry()
         grasped_f = g["is_grasped"].float()
 
-        # 1. Reach & top-down wrist orientation (strong enough for 20% table resets without burying insertion).
+        # 1. Reach, open-finger approach & top-down wrist orientation (strong 270mm pickup gradient).
         r_reach = (
-            2.5 * (1.0 - torch.tanh(3.0 * g["pinch_dist"]))
-            + 2.5 * (1.0 - torch.tanh(15.0 * g["pinch_dist"]))
+            6.0 * (1.0 - torch.tanh(2.0 * g["pinch_dist"]))
+            + 4.0 * (1.0 - torch.tanh(12.0 * g["pinch_dist"]))
         )
         pinch_z = _quat_rotate_vec(
             g["pinch_q"], torch.tensor([[0.0, 0.0, 1.0]], device=self.device).expand(self.num_envs, -1)
         )
-        r_approach = 0.5 * 0.5 * (1.0 - pinch_z[:, 2])
+        r_approach = 1.0 * 0.5 * (1.0 - pinch_z[:, 2])
         r_open_approach = (
-            0.5
-            * ((g["pinch_dist"] > 0.035) & (~g["is_grasped"])).float()
+            1.5
+            * ((g["pinch_dist"] > 0.030) & (~g["is_grasped"])).float()
             * torch.clamp((g["pad_gap"] - self.conn_spec.handle_y) / 0.030, 0.0, 1.0)
         )
 
         # 2. Gripper closing shaping near plug handle + grasp bonus.
         close_gate = (g["pinch_dist"] < 0.030).float()
-        r_close = 1.5 * close_gate * (1.0 - torch.tanh(40.0 * torch.abs(g["pad_gap"] - self.conn_spec.handle_y)))
-        r_grasp = 3.0 * grasped_f
+        r_close = 3.0 * close_gate * (1.0 - torch.tanh(40.0 * torch.abs(g["pad_gap"] - self.conn_spec.handle_y)))
+        r_grasp = 5.0 * grasped_f
 
         # 3. Lift & decoupled hover pre-alignment (keep r_lift maxed near socket so descent isn't penalized).
         lift_frac = torch.clamp((g["plug_p"][:, 2] - 0.002) / 0.045, 0.0, 1.0)
         near_sock = torch.linalg.norm(g["plug_p"] - g["sock_entry_p"], dim=-1) < 0.10
-        r_lift = 2.0 * grasped_f * torch.where(near_sock, torch.ones_like(lift_frac), lift_frac)
+        r_lift = 4.0 * grasped_f * torch.where(near_sock, torch.ones_like(lift_frac), lift_frac)
         carry_gate = torch.where(g["is_grasped"] | near_sock, 1.0, 0.0)
         cd = self.conn_spec.cavity_depth
         r_xy = (
@@ -601,7 +611,7 @@ class YamConnectorInsertionEnv(BaseEnv):
         )
 
         # 5. Seated success bonus.
-        r_success = 25.0 * g["is_success"].float()
+        r_success = 30.0 * g["is_success"].float()
 
         # 6. Gentle sim-only jamming force, side-plunge, velocity smoothness & tipped-plug penalties.
         r_side_plunge = -1.0 * carry_gate * ((g["radial_err"] > 0.008) & (g["axial_h"] < cd - 0.002)).float()

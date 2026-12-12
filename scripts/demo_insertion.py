@@ -151,7 +151,7 @@ def compose_video_frame(
 def q_to_norm_action(q_goal: np.ndarray, q_arm_now: np.ndarray, grip_target: float) -> np.ndarray:
     arm_act = np.clip((q_goal - q_arm_now) / ARM_DELTA_SCALE, -1.0, 1.0)
     grip_t = float(np.clip((grip_target - GRIPPER_CLOSED) / (GRIPPER_OPEN - GRIPPER_CLOSED), 0.0, 1.0))
-    grip_act = -1.0 if grip_t <= 0.0 else float(np.clip(0.75 * grip_t + 0.25, -1.0, 1.0))
+    grip_act = -1.0 if grip_t <= 0.0 else float(np.clip(0.95 * grip_t + 0.05, -1.0, 1.0))
     return np.concatenate([arm_act, [grip_act]]).astype(np.float32)
 
 
