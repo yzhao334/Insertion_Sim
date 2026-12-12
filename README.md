@@ -120,7 +120,7 @@ uv run python scripts/demo_insertion.py --connector rj45 --clearance-mm 0.10 --r
 uv run python scripts/demo_insertion.py --connector rj45 --clearance-mm 0.10 --misalign-mm 2.5 --record outputs/demo_misalign.mp4
 uv run python scripts/eval_policy.py --policy random --connector rj45 --episodes 1 --record outputs/eval_random.mp4
 
-# 5. Evaluate trained Stage-1 Teacher (add --pre-grasped during Stage-1 testing) or Stage-2 Vision Student checkpoints
+# 5. Evaluate trained Stage-1 Teacher (add --pre-grasped during Stage-1 testing) or Stage-2 Vision Student checkpoints (omit --seed for fresh random rollouts; pass --seed 0 to reproduce)
 uv run python scripts/eval_policy.py --policy checkpoints/teacher_best.pt --connector rj45 --clearance-mm 0.40 --pre-grasped --episodes 10 --record outputs/eval_stage1.mp4
 uv run python scripts/eval_policy.py --policy checkpoints/teacher_best.pt --connector rj45 --episodes 10
 uv run python scripts/eval_policy.py --policy checkpoints/student_best.pt --connector rj45 --episodes 10 --record outputs/eval.mp4

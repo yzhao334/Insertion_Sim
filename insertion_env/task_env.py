@@ -558,23 +558,24 @@ class YamConnectorInsertionEnv(BaseEnv):
         g = self._compute_geometry()
         grasped_f = g["is_grasped"].float()
 
-        # 1. Reach, open-finger approach & top-down wrist orientation (strong 270mm pickup gradient).
+        # 1. Reach, open-finger approach & top-down wrist orientation (fine reach requires open fingers).
+        can_straddle = g["is_grasped"] | (g["pad_gap"] > (self.conn_spec.handle_y + 0.006))
         r_reach = (
             6.0 * (1.0 - torch.tanh(2.0 * g["pinch_dist"]))
-            + 4.0 * (1.0 - torch.tanh(12.0 * g["pinch_dist"]))
+            + 4.0 * can_straddle.float() * (1.0 - torch.tanh(12.0 * g["pinch_dist"]))
         )
         pinch_z = _quat_rotate_vec(
             g["pinch_q"], torch.tensor([[0.0, 0.0, 1.0]], device=self.device).expand(self.num_envs, -1)
         )
         r_approach = 1.0 * 0.5 * (1.0 - pinch_z[:, 2])
         r_open_approach = (
-            1.5
-            * ((g["pinch_dist"] > 0.030) & (~g["is_grasped"])).float()
-            * torch.clamp((g["pad_gap"] - self.conn_spec.handle_y) / 0.030, 0.0, 1.0)
+            2.0
+            * ((g["pinch_dist"] > 0.018) & (~g["is_grasped"])).float()
+            * torch.clamp((g["pad_gap"] - self.conn_spec.handle_y) / 0.025, 0.0, 1.0)
         )
 
         # 2. Gripper closing shaping near plug handle + grasp bonus.
-        close_gate = (g["pinch_dist"] < 0.030).float()
+        close_gate = (g["pinch_dist"] < 0.018).float()
         r_close = 3.0 * close_gate * (1.0 - torch.tanh(40.0 * torch.abs(g["pad_gap"] - self.conn_spec.handle_y)))
         r_grasp = 5.0 * grasped_f
 

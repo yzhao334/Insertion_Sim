@@ -264,8 +264,8 @@ def action_to_raw_target_torch(
         scale = torch.as_tensor(ARM_ACTION_SCALE, dtype=torch.float32, device=device)
         arm_target = torch.clamp(q_home + act[:, :NUM_ARM_JOINTS] * scale, q_min, q_max)
 
-    # Smooth ramp where grip_act <= 0.05 firmly commands GRIPPER_CLOSED (-0.005).
-    grip_t = torch.clamp((act[:, NUM_ARM_JOINTS : NUM_ARM_JOINTS + 1] - 0.05) / 0.95, 0.0, 1.0)
+    # Linear gripper map across [-1, 1] -> [GRIPPER_CLOSED, GRIPPER_OPEN] so gradient is non-zero everywhere.
+    grip_t = 0.5 * (act[:, NUM_ARM_JOINTS : NUM_ARM_JOINTS + 1] + 1.0)
     grip_target = GRIPPER_CLOSED + grip_t * (GRIPPER_OPEN - GRIPPER_CLOSED)
     return torch.cat([arm_target, grip_target], dim=-1)
 

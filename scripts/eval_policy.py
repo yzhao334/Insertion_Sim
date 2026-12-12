@@ -61,11 +61,13 @@ def evaluate(
     clearance_mm: Optional[float],
     lpf_cutoff: float,
     episodes: int,
-    seed: int,
+    seed: Optional[int],
     record: Optional[Path],
     pre_grasped: bool = False,
 ) -> None:
     register_all()
+    base_seed = int(np.random.SeedSequence().entropy % (2**31 - 1000)) if (seed is None or seed < 0) else int(seed)
+    print(f"Using base_seed={base_seed}")
     if policy_arg == "scripted":
         succ = 0
         kps: List[float] = []
@@ -74,7 +76,7 @@ def evaluate(
                 connector_type=connector_type,
                 clearance_mm=clearance_mm,
                 lpf_cutoff_hz=lpf_cutoff,
-                seed=seed + ep,
+                seed=base_seed + ep,
                 record_path=record if ep == 0 else None,
             )
             succ += int(ok)
@@ -129,13 +131,13 @@ def evaluate(
         mixed_reset_prob=1.0 if pre_grasped else 0.0,
     )
     uw = env.unwrapped
-    rng = np.random.default_rng(seed)
+    rng = np.random.default_rng(base_seed)
 
     succ = 0
     kps: List[float] = []
     frames: List[np.ndarray] = []
     for ep in range(episodes):
-        obs, _ = env.reset(seed=seed + ep)
+        obs, _ = env.reset(seed=base_seed + ep)
         ep_ok = False
         ep_kp = 999.0
         ep_depth = 0.0
@@ -200,7 +202,12 @@ def main() -> None:
     parser.add_argument("--clearance-mm", type=float, default=None)
     parser.add_argument("--lpf-cutoff", type=float, default=1.0)
     parser.add_argument("--episodes", type=int, default=5)
-    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Base RNG seed for reproducible rollouts; omit (or pass -1) for a fresh random seed each run.",
+    )
     parser.add_argument("--record", type=Path, default=None)
     parser.add_argument(
         "--pre-grasped",
