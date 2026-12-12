@@ -1,0 +1,18 @@
+[project]
+name = "insertion-sim"
+version = "0.1.0"
+description = "ManiSkill3 simulation and 2-stage RL + vision DAgger for YAM connector insertion"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "gymnasium>=0.29.1",
+    "imageio>=2.34.0",
+    "imageio-ffmpeg>=0.5.1",
+    "mani-skill>=3.0.0b20",
+    "matplotlib>=3.8.0",
+    "numpy>=1.26.0,<2.3.0",
+    "pillow>=10.0.0",
+    "scipy>=1.11.0",
+    "torch>=2.2.0",
+    "torchvision>=0.17.0",
+    "trimesh>=4.0.0",
+]

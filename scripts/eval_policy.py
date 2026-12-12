@@ -1,0 +1,197 @@
+"""Evaluate Stage-1 Teacher (.pt), Stage-2 Vision Student (.pt), scripted, or zero policies."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+from typing import List, Optional
+
+import gymnasium as gym
+import imageio.v2 as imageio
+import numpy as np
+import torch
+import torch.nn as nn
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from insertion_env import CONNECTOR_SPECS, NUM_ACTIONS, TEACHER_STATE_DIM, register_all
+from insertion_env.vision import VisionStudentWrapper
+from scripts.demo_insertion import _has_vulkan, compose_video_frame, run_demo
+
+
+class TeacherMLP(nn.Module):
+    """Actor MLP matching CleanRL PPO Stage-1 Teacher checkpoint."""
+
+    def __init__(self, obs_dim: int = TEACHER_STATE_DIM, act_dim: int = NUM_ACTIONS) -> None:
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(obs_dim, 256),
+            nn.SiLU(),
+            nn.Linear(256, 256),
+            nn.SiLU(),
+            nn.Linear(256, 128),
+            nn.SiLU(),
+            nn.Linear(128, act_dim),
+        )
+
+    def forward(self, obs: torch.Tensor) -> torch.Tensor:
+        return torch.tanh(self.net(obs))
+
+
+def evaluate(
+    policy_arg: str,
+    connector_type: str,
+    clearance_mm: Optional[float],
+    lpf_cutoff: float,
+    episodes: int,
+    seed: int,
+    record: Optional[Path],
+) -> None:
+    register_all()
+    if policy_arg == "scripted":
+        succ = 0
+        kps: List[float] = []
+        for ep in range(episodes):
+            ok, kp_mm, depth_mm, peak_f = run_demo(
+                connector_type=connector_type,
+                clearance_mm=clearance_mm,
+                lpf_cutoff_hz=lpf_cutoff,
+                seed=seed + ep,
+                record_path=record if ep == 0 else None,
+            )
+            succ += int(ok)
+            kps.append(kp_mm)
+        print(f"Summary (scripted): success_rate={succ}/{episodes} ({100.0*succ/episodes:.1f}%), mean_kp_err={np.mean(kps):.2f} mm")
+        return
+
+    is_vision = False
+    teacher = None
+    obs_mean = None
+    obs_std = None
+    student = None
+
+    if policy_arg in ("zero", "random"):
+        pass
+    else:
+        ckpt = torch.load(policy_arg, map_location="cpu")
+        if "model_state_dict" in ckpt and "proprio_mean" in ckpt:
+            is_vision = True
+            student = VisionStudentWrapper(policy_arg, device="cpu")
+        else:
+            teacher = TeacherMLP(
+                obs_dim=int(ckpt.get("obs_dim", TEACHER_STATE_DIM)),
+                act_dim=int(ckpt.get("act_dim", NUM_ACTIONS)),
+            )
+            teacher.load_state_dict(ckpt["actor_state_dict"])
+            teacher.eval()
+            obs_mean = torch.as_tensor(ckpt["obs_mean"], dtype=torch.float32)
+            obs_std = torch.clamp(torch.as_tensor(ckpt["obs_std"], dtype=torch.float32), min=1e-6)
+
+    want_rgbd = is_vision or (record is not None)
+    if want_rgbd and not _has_vulkan():
+        raise RuntimeError(
+            "Vision/video evaluation requires Vulkan (libvulkan.so.1). "
+            "Install `sudo apt install -y libvulkan1 mesa-vulkan-drivers`."
+        )
+
+    env = gym.make(
+        "YamConnectorInsertion-v1",
+        num_envs=1,
+        obs_mode="rgbd" if want_rgbd else "state",
+        control_mode="pd_joint_pos",
+        render_mode="rgb_array" if record is not None else None,
+        sim_backend="cpu",
+        render_backend=("cuda" if torch.cuda.is_available() else "cpu") if want_rgbd else "none",
+        connector_type=connector_type,
+        clearance_mm=clearance_mm,
+        lpf_cutoff_range=(lpf_cutoff, lpf_cutoff),
+        mixed_reset_prob=0.0,
+    )
+    uw = env.unwrapped
+    rng = np.random.default_rng(seed)
+
+    succ = 0
+    kps: List[float] = []
+    frames: List[np.ndarray] = []
+    for ep in range(episodes):
+        obs, _ = env.reset(seed=seed + ep)
+        ep_ok = False
+        ep_kp = 999.0
+        ep_depth = 0.0
+        peak_f = 0.0
+        for step_idx in range(320):
+            if policy_arg == "zero":
+                act = torch.zeros((1, NUM_ACTIONS), dtype=torch.float32)
+            elif policy_arg == "random":
+                act = torch.from_numpy(rng.uniform(-0.25, 0.25, size=(1, NUM_ACTIONS)).astype(np.float32))
+            elif is_vision:
+                assert student is not None
+                w_rgb = obs["sensor_data"]["wrist_cam"]["rgb"].permute(0, 3, 1, 2).float() / 255.0
+                w_dep = torch.clamp(obs["sensor_data"]["wrist_cam"]["depth"].permute(0, 3, 1, 2).float() / 1000.0, 0.0, 1.0)
+                w_in = torch.cat([w_rgb, w_dep], dim=1) if student.wrist_in_channels == 4 else w_rgb
+                g_rgb = obs["sensor_data"]["global_cam"]["rgb"].permute(0, 3, 1, 2).float() / 255.0
+                prop = uw.get_student_proprio()
+                act = student(w_in, prop, g_rgb)
+            else:
+                assert teacher is not None and obs_mean is not None and obs_std is not None
+                with torch.no_grad():
+                    act = teacher((obs.float() - obs_mean) / obs_std)
+
+            obs, _, _, _, _ = env.step(act)
+            ev = uw.evaluate()
+            ep_kp = float(ev["kp_dist_mm"][0])
+            ep_depth = float(ev["insert_depth_mm"][0])
+            f_n = float(ev["contact_force_n"][0])
+            peak_f = max(peak_f, f_n)
+            if bool(ev["success"][0]):
+                ep_ok = True
+            if record is not None and ep == 0 and (step_idx % 2 == 0):
+                main_rgb = env.render()[0].cpu().numpy()
+                w_rgb_np = obs["sensor_data"]["wrist_cam"]["rgb"][0].cpu().numpy()
+                g_rgb_np = obs["sensor_data"]["global_cam"]["rgb"][0].cpu().numpy()
+                hud = (
+                    f"{connector_type.upper()} | LPF={lpf_cutoff:.1f}Hz | kp={ep_kp:4.1f}mm | "
+                    f"F={f_n:4.1f}N | {'SEATED' if ep_ok else Path(policy_arg).name}"
+                )
+                frames.append(compose_video_frame(main_rgb, w_rgb_np, g_rgb_np, hud, highlight=ep_ok))
+        succ += int(ep_ok)
+        kps.append(ep_kp)
+        print(f"Episode {ep+1}/{episodes}: success={ep_ok}, kp_dist={ep_kp:.2f} mm, depth={ep_depth:.1f} mm, peak_F={peak_f:.1f} N")
+
+    env.close()
+    if record is not None and frames:
+        record.parent.mkdir(parents=True, exist_ok=True)
+        with imageio.get_writer(str(record), fps=25, codec="libx264", pixelformat="yuv420p") as w:
+            for fr in frames:
+                w.append_data(fr)
+        print(f"Saved MP4 {record}")
+    print(f"Summary ({policy_arg}): success_rate={succ}/{episodes} ({100.0*succ/episodes:.1f}%), mean_kp_err={np.mean(kps):.2f} mm")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--policy", type=str, default="scripted")
+    parser.add_argument("--connector", choices=tuple(CONNECTOR_SPECS.keys()), default="rj45")
+    parser.add_argument("--clearance-mm", type=float, default=None)
+    parser.add_argument("--lpf-cutoff", type=float, default=1.0)
+    parser.add_argument("--episodes", type=int, default=5)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--record", type=Path, default=None)
+    args = parser.parse_args()
+
+    evaluate(
+        policy_arg=args.policy,
+        connector_type=args.connector,
+        clearance_mm=args.clearance_mm,
+        lpf_cutoff=args.lpf_cutoff,
+        episodes=args.episodes,
+        seed=args.seed,
+        record=args.record,
+    )
+
+
+if __name__ == "__main__":
+    main()
