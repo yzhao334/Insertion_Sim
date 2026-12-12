@@ -54,6 +54,32 @@ ManiSkill3 (SAPIEN / PhysX 5) simulation and 2-stage RL + Vision DAgger pipeline
 
 ---
 
+## Training Method & Curriculum Design
+
+Instead of brittle end-to-end RL directly from raw images, training uses a **2-stage Teacher–Student pipeline** with **dual curricula** and **multi-stage dense reward shaping**:
+
+### Stage 1 — Privileged Teacher RL (`notebooks/train_teacher_ppo.ipynb`)
+Vectorized PyTorch **PPO + GAE** (`512` parallel GPU envs on T4 / `1,024` on L4, headless `render_backend="none"`) trained on the 101-dim privileged state (`q`, `dq`, `u_filt`, `u_filt - q`, Damiao motor torques, true plug/socket poses, 4-corner keypoint deltas, and simulator contact force):
+
+1. **Progressive Clearance Curriculum (`CLEARANCE_STAGES_MM`):**
+   - Total training (`24M` steps) progresses across 3 stages (`[0.40, 0.20, 0.10] mm` for `rj45`/`molex`, `[0.20, 0.10, 0.05] mm` for `usbc`), carrying forward the trained Actor/Critic weights and observation normalizer.
+   - Physics stepping automatically refines from `500 Hz` (`> 0.15 mm`) to **`1,000 Hz`** (`<= 0.15 mm`).
+2. **Mixed-Reset Task Curriculum (`mixed_reset_prob = 0.35`):**
+   - **35% pre-grasped episodes** start with the plug already held above the randomized socket (`±35 mm` XY, `±25°` yaw) so PPO immediately learns fine rim alignment and compliant insertion under `0.5–1.0 Hz` LPF lag.
+   - **65% full episodes** start at home pose with the plug on the table (`±25 mm` XY, `±15°` yaw) so the same policy learns reach, grasp, lift, transport, and insertion.
+3. **Dense Multi-Stage Reward (`insertion_env/task_env.py`):**
+   - **Reach & Top-Down Approach (`r_reach + r_approach`):** Pulls `pinch_site` onto the connector handle top-down.
+   - **Grasp & Lift (`r_grasp + r_lift`):** Rewards closed grip around the handle and lifting clear of the workbench.
+   - **4-Keypoint Mating Alignment (`r_align`):** Coarse (`50 mm`) + fine (`12 mm`) exponential attraction over 4 plug-tip and cavity corners (jointly captures XY, Z, roll, pitch, and yaw).
+   - **Alignment-Gated Insertion Depth (`r_insert`):** Rewards axial insertion depth **only** when radial error `< 8 mm` and axis cosine `> 0.94`, preventing pressing down beside the socket.
+   - **Seated Success & Jamming Penalty:** `+15.0` seated bonus, `-0.08 * max(0, ||F_contact|| - 12 N)` sim-only contact force penalty, velocity smoothness, and tipped-plug penalties.
+
+### Stage 2 — Dual-Camera Vision Student via DAgger (`notebooks/train_vision_student.ipynb`)
+Distills the frozen Stage-1 Teacher into the deployable **ResNet-18 + SpatialSoftmax** policy (`wrist_cam` 3-ch RGB default, `global_cam` 3-ch RGB, and 49-dim proprioception — no wrist F/T sensor) over **4 GPU-batched DAgger rounds** (`beta: 1.0 -> 0.7 -> 0.49 -> 0.343`):
+- Trains with PyTorch AMP FP16 using **Teacher action MSE + `0.25 *` 6D relative socket-to-plug pose auxiliary loss** and mild brightness jitter (`0.9–1.1×`).
+
+---
+
 ## Google Colab Training Guide (Stage 1 Teacher -> Stage 2 Vision Student)
 
 1. **Stage 1 (Teacher RL on T4/L4 GPU):** Open [`notebooks/train_teacher_ppo.ipynb`](https://colab.research.google.com/github/yzhao334/Insertion_Sim/blob/main/notebooks/train_teacher_ppo.ipynb) in Google Colab (`Runtime -> Change runtime type -> T4 GPU`), mount Google Drive, and click **Runtime -> Run all**. Checkpoints and `metrics.csv` auto-save to `MyDrive/insertion_sim_runs/yam_rj45_teacher_v1/` with automatic Drive resume and `AUTO_DISCONNECT = True`.

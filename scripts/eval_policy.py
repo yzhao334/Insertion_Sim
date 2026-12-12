@@ -40,6 +40,11 @@ class TeacherMLP(nn.Module):
     def forward(self, obs: torch.Tensor) -> torch.Tensor:
         return torch.tanh(self.net(obs))
 
+    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        if state_dict and not any(k.startswith("net.") for k in state_dict):
+            state_dict = {f"net.{k}": v for k, v in state_dict.items()}
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
+
 
 def evaluate(
     policy_arg: str,
@@ -143,7 +148,8 @@ def evaluate(
             else:
                 assert teacher is not None and obs_mean is not None and obs_std is not None
                 with torch.no_grad():
-                    act = teacher((obs.float() - obs_mean) / obs_std)
+                    state_vec = uw.get_teacher_state().float()
+                    act = teacher((state_vec - obs_mean) / obs_std)
 
             obs, _, _, _, _ = env.step(act)
             ev = uw.evaluate()

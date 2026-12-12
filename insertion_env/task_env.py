@@ -318,7 +318,7 @@ class YamConnectorInsertionEnv(BaseEnv):
             else:
                 is_pre = torch.rand(b) < self.mixed_reset_prob
 
-            q_home = torch.as_tensor(Q_ARM_HOME, dtype=torch.float32).unsqueeze(0).expand(b, -1)
+            q_home = torch.as_tensor(Q_ARM_HOME, dtype=torch.float32, device=self.device).unsqueeze(0).expand(b, -1)
             q_pre = torch.tensor(
                 [[0.24, 1.38, 1.28, -1.08, 0.0, 0.24]], dtype=torch.float32
             ).expand(b, -1)
@@ -331,8 +331,13 @@ class YamConnectorInsertionEnv(BaseEnv):
             q_full = torch.cat([q_arm, q_grip], dim=-1)
             self.agent.reset(q_full)
             self.agent.robot.set_pose(
-                Pose.create_from_pq(p=torch.tensor([[0.0, 0.0, 0.001]]).expand(b, -1))
+                Pose.create_from_pq(p=torch.tensor([[0.0, 0.0, 0.001]], device=self.device).expand(b, -1))
             )
+
+            if self.gpu_sim_enabled:
+                self.scene._gpu_apply_all()
+                self.scene.px.gpu_update_articulation_kinematics()
+                self.scene._gpu_fetch_all()
 
             # For pre-grasped curriculum episodes, place plug cleanly inside pinch_site.
             pinch_p = self.agent.pinch_pose.p[env_idx]
