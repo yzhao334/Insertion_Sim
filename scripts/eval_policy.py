@@ -25,8 +25,14 @@ from scripts.demo_insertion import _has_vulkan, compose_video_frame, run_demo
 class TeacherMLP(nn.Module):
     """Actor MLP matching CleanRL PPO Stage-1 Teacher checkpoint."""
 
-    def __init__(self, obs_dim: int = TEACHER_STATE_DIM, act_dim: int = NUM_ACTIONS) -> None:
+    def __init__(
+        self,
+        obs_dim: int = TEACHER_STATE_DIM,
+        act_dim: int = NUM_ACTIONS,
+        action_head: str = "tanh",
+    ) -> None:
         super().__init__()
+        self.action_head = action_head
         self.net = nn.Sequential(
             nn.Linear(obs_dim, 256),
             nn.SiLU(),
@@ -38,7 +44,10 @@ class TeacherMLP(nn.Module):
         )
 
     def forward(self, obs: torch.Tensor) -> torch.Tensor:
-        return torch.tanh(self.net(obs))
+        out = self.net(obs)
+        if self.action_head == "linear":
+            return torch.clamp(out, -1.0, 1.0)
+        return torch.tanh(out)
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
         if state_dict and not any(k.startswith("net.") for k in state_dict):
@@ -89,6 +98,7 @@ def evaluate(
             teacher = TeacherMLP(
                 obs_dim=int(ckpt.get("obs_dim", TEACHER_STATE_DIM)),
                 act_dim=int(ckpt.get("act_dim", NUM_ACTIONS)),
+                action_head=str(ckpt.get("action_head", "tanh")),
             )
             teacher.load_state_dict(ckpt["actor_state_dict"])
             teacher.eval()

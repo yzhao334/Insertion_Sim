@@ -543,8 +543,11 @@ class YamConnectorInsertionEnv(BaseEnv):
         g = self._compute_geometry()
         grasped_f = g["is_grasped"].float()
 
-        # 1. Reach & top-down wrist orientation (continuous with no drop at grasp).
-        r_reach = 2.0 * (1.0 - torch.tanh(5.0 * g["pinch_dist"]))
+        # 1. Reach & top-down wrist orientation (coarse + fine tanh, no drop at grasp).
+        r_reach = (
+            2.5 * (1.0 - torch.tanh(3.0 * g["pinch_dist"]))
+            + 1.5 * (1.0 - torch.tanh(15.0 * g["pinch_dist"]))
+        )
         pinch_z = _quat_rotate_vec(
             g["pinch_q"], torch.tensor([[0.0, 0.0, 1.0]], device=self.device).expand(self.num_envs, -1)
         )
@@ -555,10 +558,10 @@ class YamConnectorInsertionEnv(BaseEnv):
         r_close = 1.5 * close_gate * (1.0 - torch.tanh(40.0 * torch.abs(g["pad_gap"] - self.conn_spec.handle_y)))
         r_grasp = 2.0 * grasped_f
 
-        # 3. Lift & 4-keypoint mating alignment (gated on grasp or socket proximity).
+        # 3. Lift & 4-keypoint mating alignment (keep r_lift maxed near socket so descent isn't penalized).
         lift_frac = torch.clamp((g["plug_p"][:, 2] - 0.002) / 0.045, 0.0, 1.0)
-        r_lift = 2.0 * grasped_f * lift_frac
         near_sock = torch.linalg.norm(g["plug_p"] - g["sock_entry_p"], dim=-1) < 0.10
+        r_lift = 2.0 * grasped_f * torch.where(near_sock, torch.ones_like(lift_frac), lift_frac)
         carry_gate = torch.where(g["is_grasped"] | near_sock, 1.0, 0.0)
         r_align = carry_gate * (
             4.0 * (1.0 - torch.tanh(5.0 * g["kp_dist"]))
@@ -566,9 +569,9 @@ class YamConnectorInsertionEnv(BaseEnv):
         )
 
         # 4. Alignment-gated insertion depth.
-        aligned = (g["radial_err"] < 0.008) & (g["axis_cos"] > 0.94)
+        aligned_guide = (g["radial_err"] < 0.010) & (g["axis_cos"] > 0.90)
         r_insert = torch.where(
-            aligned,
+            aligned_guide,
             8.0 * g["depth_frac"] + 4.0 * (1.0 - torch.tanh(80.0 * g["kp_dist"])),
             torch.zeros_like(g["depth_frac"]),
         )
