@@ -19,6 +19,8 @@ from insertion_env.config import (
     STUDENT_PROPRIO_DIM,
     TEACHER_OBS_DIM,
     TEACHER_STATE_DIM,
+    USE_WRIST_DEPTH,
+    WRIST_IN_CHANNELS,
     LowPassFilterNP,
     LowPassFilterTorch,
 )
@@ -47,6 +49,8 @@ __all__ = [
     "STUDENT_PROPRIO_DIM",
     "TEACHER_OBS_DIM",
     "TEACHER_STATE_DIM",
+    "USE_WRIST_DEPTH",
+    "WRIST_IN_CHANNELS",
     "LowPassFilterNP",
     "LowPassFilterTorch",
     "register_all",

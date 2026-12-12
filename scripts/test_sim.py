@@ -59,20 +59,21 @@ def verify_lpf() -> None:
 
 
 def verify_vision_policy() -> None:
-    net = ResNetVisionPolicy(
-        proprio_dim=STUDENT_PROPRIO_DIM,
-        action_dim=NUM_ACTIONS,
-        pretrained=False,
-        wrist_in_channels=4,
-        use_global_cam=True,
-    )
-    wrist = torch.rand(2, 4, 128, 128)
     glob = torch.rand(2, 3, 128, 128)
     prop = torch.randn(2, STUDENT_PROPRIO_DIM)
-    act, aux = net(wrist, prop, glob)
-    assert act.shape == (2, NUM_ACTIONS) and aux.shape == (2, 6)
-    assert torch.all(act >= -1.0) and torch.all(act <= 1.0)
-    print(f"[PASS] ResNetVisionPolicy forward OK: act={tuple(act.shape)}, aux_pose={tuple(aux.shape)}")
+    for w_ch in (3, 4):
+        net = ResNetVisionPolicy(
+            proprio_dim=STUDENT_PROPRIO_DIM,
+            action_dim=NUM_ACTIONS,
+            pretrained=False,
+            wrist_in_channels=w_ch,
+            use_global_cam=True,
+        )
+        wrist = torch.rand(2, w_ch, 128, 128)
+        act, aux = net(wrist, prop, glob)
+        assert act.shape == (2, NUM_ACTIONS) and aux.shape == (2, 6)
+        assert torch.all(act >= -1.0) and torch.all(act <= 1.0)
+    print("[PASS] ResNetVisionPolicy forward OK (wrist 3-ch RGB & 4-ch RGB-D): act=(2, 7), aux_pose=(2, 6)")
 
 
 def verify_maniskill_envs() -> None:

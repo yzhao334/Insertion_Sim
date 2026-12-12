@@ -26,6 +26,10 @@ GRIPPER_JOINT_NAMES: Tuple[str, ...] = ("left_finger", "right_finger")
 NUM_ARM_JOINTS: int = len(ARM_JOINT_NAMES)
 NUM_ACTIONS: int = NUM_ARM_JOINTS + 1  # 6 arm joint targets + 1 gripper target
 
+# Wrist camera depth channel toggle (default RGB-only to avoid close-range D405 sim2real artifacts).
+USE_WRIST_DEPTH: bool = False
+WRIST_IN_CHANNELS: int = 4 if USE_WRIST_DEPTH else 3
+
 # Home pose poised above table workspace looking down with wrist D405 camera.
 Q_ARM_HOME: np.ndarray = np.array([0.0, 1.05, 1.38, -1.15, 0.0, 0.0], dtype=np.float32)
 

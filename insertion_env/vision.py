@@ -87,7 +87,7 @@ class ResNetVisionPolicy(nn.Module):
         proprio_dim: int = STUDENT_PROPRIO_DIM,
         action_dim: int = NUM_ACTIONS,
         pretrained: bool = True,
-        wrist_in_channels: int = 4,
+        wrist_in_channels: int = 3,
         use_global_cam: bool = True,
     ) -> None:
         super().__init__()
@@ -165,7 +165,7 @@ class VisionStudentWrapper:
         self.device = torch.device(device)
         ckpt = torch.load(str(ckpt_path), map_location=self.device)
         self.use_global_cam = bool(ckpt.get("use_global_cam", True))
-        self.wrist_in_channels = int(ckpt.get("wrist_in_channels", 4))
+        self.wrist_in_channels = int(ckpt.get("wrist_in_channels", 3))
         self.proprio_mean = torch.as_tensor(ckpt["proprio_mean"], dtype=torch.float32, device=self.device)
         self.proprio_std = torch.clamp(
             torch.as_tensor(ckpt["proprio_std"], dtype=torch.float32, device=self.device), min=1e-6

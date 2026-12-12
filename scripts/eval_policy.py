@@ -90,21 +90,23 @@ def evaluate(
             obs_mean = torch.as_tensor(ckpt["obs_mean"], dtype=torch.float32)
             obs_std = torch.clamp(torch.as_tensor(ckpt["obs_std"], dtype=torch.float32), min=1e-6)
 
-    want_rgbd = is_vision or (record is not None)
-    if want_rgbd and not _has_vulkan():
+    want_vis = is_vision or (record is not None)
+    want_depth = is_vision and student is not None and student.wrist_in_channels == 4
+    if want_vis and not _has_vulkan():
         raise RuntimeError(
             "Vision/video evaluation requires Vulkan (libvulkan.so.1). "
             "Install `sudo apt install -y libvulkan1 mesa-vulkan-drivers`."
         )
 
+    obs_mode = "rgbd" if want_depth else ("rgb" if want_vis else "state")
     env = gym.make(
         "YamConnectorInsertion-v1",
         num_envs=1,
-        obs_mode="rgbd" if want_rgbd else "state",
+        obs_mode=obs_mode,
         control_mode="pd_joint_pos",
         render_mode="rgb_array" if record is not None else None,
         sim_backend="cpu",
-        render_backend=("cuda" if torch.cuda.is_available() else "cpu") if want_rgbd else "none",
+        render_backend=("cuda" if torch.cuda.is_available() else "cpu") if want_vis else "none",
         connector_type=connector_type,
         clearance_mm=clearance_mm,
         lpf_cutoff_range=(lpf_cutoff, lpf_cutoff),
@@ -130,8 +132,11 @@ def evaluate(
             elif is_vision:
                 assert student is not None
                 w_rgb = obs["sensor_data"]["wrist_cam"]["rgb"].permute(0, 3, 1, 2).float() / 255.0
-                w_dep = torch.clamp(obs["sensor_data"]["wrist_cam"]["depth"].permute(0, 3, 1, 2).float() / 1000.0, 0.0, 1.0)
-                w_in = torch.cat([w_rgb, w_dep], dim=1) if student.wrist_in_channels == 4 else w_rgb
+                if student.wrist_in_channels == 4:
+                    w_dep = torch.clamp(obs["sensor_data"]["wrist_cam"]["depth"].permute(0, 3, 1, 2).float() / 1000.0, 0.0, 1.0)
+                    w_in = torch.cat([w_rgb, w_dep], dim=1)
+                else:
+                    w_in = w_rgb
                 g_rgb = obs["sensor_data"]["global_cam"]["rgb"].permute(0, 3, 1, 2).float() / 255.0
                 prop = uw.get_student_proprio()
                 act = student(w_in, prop, g_rgb)
