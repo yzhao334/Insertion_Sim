@@ -548,25 +548,30 @@ class YamConnectorInsertionEnv(BaseEnv):
         g = self._compute_geometry()
         grasped_f = g["is_grasped"].float()
 
-        # 1. Reach & top-down wrist orientation (coarse + fine tanh, trimmed baseline so insertion dominates).
+        # 1. Reach & top-down wrist orientation (strong enough for 20% table resets without burying insertion).
         r_reach = (
-            1.0 * (1.0 - torch.tanh(3.0 * g["pinch_dist"]))
-            + 0.5 * (1.0 - torch.tanh(15.0 * g["pinch_dist"]))
+            2.5 * (1.0 - torch.tanh(3.0 * g["pinch_dist"]))
+            + 2.5 * (1.0 - torch.tanh(15.0 * g["pinch_dist"]))
         )
         pinch_z = _quat_rotate_vec(
             g["pinch_q"], torch.tensor([[0.0, 0.0, 1.0]], device=self.device).expand(self.num_envs, -1)
         )
-        r_approach = 0.25 * 0.5 * (1.0 - pinch_z[:, 2])
+        r_approach = 0.5 * 0.5 * (1.0 - pinch_z[:, 2])
+        r_open_approach = (
+            0.5
+            * ((g["pinch_dist"] > 0.035) & (~g["is_grasped"])).float()
+            * torch.clamp((g["pad_gap"] - self.conn_spec.handle_y) / 0.030, 0.0, 1.0)
+        )
 
         # 2. Gripper closing shaping near plug handle + grasp bonus.
         close_gate = (g["pinch_dist"] < 0.030).float()
-        r_close = 0.5 * close_gate * (1.0 - torch.tanh(40.0 * torch.abs(g["pad_gap"] - self.conn_spec.handle_y)))
-        r_grasp = 1.0 * grasped_f
+        r_close = 1.5 * close_gate * (1.0 - torch.tanh(40.0 * torch.abs(g["pad_gap"] - self.conn_spec.handle_y)))
+        r_grasp = 3.0 * grasped_f
 
-        # 3. Lift & 4-keypoint mating alignment (keep r_lift maxed near socket so descent isn't penalized).
+        # 3. Lift & decoupled hover pre-alignment (keep r_lift maxed near socket so descent isn't penalized).
         lift_frac = torch.clamp((g["plug_p"][:, 2] - 0.002) / 0.045, 0.0, 1.0)
         near_sock = torch.linalg.norm(g["plug_p"] - g["sock_entry_p"], dim=-1) < 0.10
-        r_lift = 1.0 * grasped_f * torch.where(near_sock, torch.ones_like(lift_frac), lift_frac)
+        r_lift = 2.0 * grasped_f * torch.where(near_sock, torch.ones_like(lift_frac), lift_frac)
         carry_gate = torch.where(g["is_grasped"] | near_sock, 1.0, 0.0)
         cd = self.conn_spec.cavity_depth
         r_xy = (
@@ -606,7 +611,7 @@ class YamConnectorInsertionEnv(BaseEnv):
         r_drop = -0.25 * (g["plug_z"][:, 2] < 0.45).float()
 
         return (
-            r_reach + r_approach + r_close + r_grasp + r_lift
+            r_reach + r_approach + r_open_approach + r_close + r_grasp + r_lift
             + r_align + r_insert + r_success
             + r_side_plunge + r_force_pen + r_smooth + r_drop
         )
