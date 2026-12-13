@@ -559,18 +559,13 @@ class YamConnectorInsertionEnv(BaseEnv):
         grasped_f = g["is_grasped"].float()
         upright = torch.clamp((g["plug_z"][:, 2] - 0.55) / 0.45, 0.0, 1.0)
 
-        # 1. Vertical top-down reach, aligned finger yaw, & open-finger approach.
-        # Target hovers up to 45 mm above plug handle until XY-centered (< 12 mm) to avoid side-swiping/tipping.
+        # 1. Strictly monotonic 3D reach, aligned finger yaw, & zero-barrier open-finger approach.
         pinch_xy_dist = torch.linalg.norm(g["pinch_p"][:, :2] - g["plug_grasp_p"][:, :2], dim=-1)
-        z_clearance = 0.045 * torch.clamp((pinch_xy_dist - 0.012) / 0.040, 0.0, 1.0) * (~g["is_grasped"]).float()
-        reach_target = g["plug_grasp_p"].clone()
-        reach_target[:, 2] = reach_target[:, 2] + z_clearance
-        reach_dist = torch.linalg.norm(g["pinch_p"] - reach_target, dim=-1)
-
         can_straddle = g["is_grasped"] | (g["pad_gap"] > (self.conn_spec.handle_y + 0.007))
         r_reach = (
-            5.0 * (1.0 - torch.tanh(2.5 * reach_dist))
-            + 5.0 * can_straddle.float() * upright * (1.0 - torch.tanh(15.0 * g["pinch_dist"]))
+            5.0 * (1.0 - torch.tanh(3.0 * g["pinch_dist"]))
+            + 4.0 * can_straddle.float() * upright * (1.0 - torch.tanh(18.0 * pinch_xy_dist))
+            + 6.0 * can_straddle.float() * upright * (1.0 - torch.tanh(22.0 * g["pinch_dist"]))
         )
         pinch_z = _quat_rotate_vec(
             g["pinch_q"], torch.tensor([[0.0, 0.0, 1.0]], device=self.device).expand(self.num_envs, -1)
@@ -585,25 +580,32 @@ class YamConnectorInsertionEnv(BaseEnv):
         # Align finger slide axis (+pinch_x) with plug +Y handle flat to match pre_grasped frame cleanly.
         finger_yaw_align = 0.5 * (1.0 + (pinch_x * plug_y).sum(dim=-1))
         r_approach = 2.0 * top_down + 1.5 * (~g["is_grasped"]).float() * upright * finger_yaw_align
-        open_gate = torch.clamp((g["pinch_dist"] - 0.016) / 0.025, 0.0, 1.0) * (~g["is_grasped"]).float()
-        r_open_approach = (
-            2.0
-            * open_gate
-            * torch.clamp((g["pad_gap"] - (self.conn_spec.handle_y + 0.004)) / 0.025, 0.0, 1.0)
+        # Penalty-only open-finger guard (strictly 0 when fingers are open, so zero barrier to descending!).
+        far_gate = torch.clamp((g["pinch_dist"] - 0.018) / 0.020, 0.0, 1.0) * (~g["is_grasped"]).float()
+        closed_early = torch.clamp(
+            ((self.conn_spec.handle_y + 0.014) - g["pad_gap"]) / 0.014, 0.0, 1.0
         )
+        r_open_approach = -2.5 * far_gate * closed_early
+        # Penalize sweeping low (<25 mm above handle) before XY-centered (<14 mm) to prevent tipping plug.
+        low_side_swipe = (
+            (~g["is_grasped"]).float()
+            * torch.clamp((pinch_xy_dist - 0.014) / 0.020, 0.0, 1.0)
+            * torch.clamp((g["plug_grasp_p"][:, 2] + 0.025 - g["pinch_p"][:, 2]) / 0.025, 0.0, 1.0)
+        )
+        r_side_swipe = -2.5 * low_side_swipe
 
         # 2. Smooth, zero-lag firm gripper clamping near upright handle + grasp bonus.
-        close_gate = torch.clamp((0.022 - g["pinch_dist"]) / 0.010, 0.0, 1.0) * upright
+        close_gate = torch.clamp((0.020 - g["pinch_dist"]) / 0.010, 0.0, 1.0) * upright
         lpf_grip_norm = torch.clamp(
             (self.lpf.state[:, NUM_ARM_JOINTS] - GRIPPER_CLOSED) / (GRIPPER_OPEN - GRIPPER_CLOSED),
             0.0,
             1.0,
         )
         cmd_grip_norm = 0.5 * (torch.clamp(self.last_action[:, NUM_ARM_JOINTS], -1.0, 1.0) + 1.0)
-        r_close = 3.5 * close_gate * (0.65 * (1.0 - lpf_grip_norm) + 0.35 * (1.0 - cmd_grip_norm))
-        r_grasp = 6.0 * grasped_f * upright
+        r_close = 4.0 * close_gate * (0.65 * (1.0 - lpf_grip_norm) + 0.35 * (1.0 - cmd_grip_norm))
+        r_grasp = 8.0 * grasped_f * upright
 
-        # 3. Conflict-free lift, full-table coarse-to-fine XY transport, & decoupled hover pre-alignment.
+        # 3. Conflict-free lift, full-table coarse-to-fine XY transport, & non-conflicting pre-alignment.
         lift_frac = torch.clamp((g["plug_p"][:, 2] - 0.002) / 0.032, 0.0, 1.0)
         near_sock = torch.linalg.norm(g["plug_p"] - g["sock_entry_p"], dim=-1) < 0.06
         r_lift = 4.0 * grasped_f * upright * torch.where(near_sock, torch.ones_like(lift_frac), lift_frac)
@@ -612,7 +614,7 @@ class YamConnectorInsertionEnv(BaseEnv):
         r_xy = (
             5.0 * (1.0 - torch.tanh(4.0 * g["radial_err"]))
             + 4.0 * (1.0 - torch.tanh(25.0 * g["radial_err"]))
-            + 6.0 * (1.0 - torch.tanh(150.0 * g["radial_err"]))
+            + 4.0 * (1.0 - torch.tanh(120.0 * g["radial_err"]))
         )
         tilt_err = torch.acos(torch.clamp(g["axis_cos"], -1.0 + 1e-6, 1.0 - 1e-6))
         yaw_err = torch.acos(torch.clamp(g["yaw_match"], -1.0 + 1e-6, 1.0 - 1e-6))
@@ -623,36 +625,46 @@ class YamConnectorInsertionEnv(BaseEnv):
             + 4.0 * (1.0 - torch.tanh(12.0 * yaw_err))
         )
         align_gate = (
-            torch.exp(-((g["radial_err"] / 0.006) ** 2))
+            torch.exp(-((g["radial_err"] / 0.0055) ** 2))
             * torch.exp(-((tilt_err / 0.14) ** 2))
             * torch.exp(-((yaw_err / 0.14) ** 2))
         )
-        h_target = (1.0 - align_gate) * (cd + 0.016)
-        r_z = 4.0 * (1.0 - torch.tanh(40.0 * torch.abs(g["axial_h"] - h_target)))
-        r_align = carry_gate * (r_xy + r_ori + r_z)
+        # Hover height guide only when unaligned (<=2.0); aligning smoothly hands off to >=2.0 descent funnel.
+        r_hover_unaligned = (1.0 - align_gate) * 2.0 * (
+            1.0 - torch.tanh(35.0 * torch.abs(g["axial_h"] - (cd + 0.014)))
+        )
+        r_align = carry_gate * (r_xy + r_ori + r_hover_unaligned)
 
-        # 4. Alignment-gated sub-mm insertion depth & fine keypoint homing.
-        aligned_guide = (g["radial_err"] < 0.006) & (tilt_err < 0.18) & (yaw_err < 0.18)
-        r_insert = torch.where(
-            aligned_guide,
-            16.0 * g["depth_frac"]
-            + 8.0 * (1.0 - torch.tanh(200.0 * g["kp_dist"]))
-            + 6.0 * (1.0 - torch.tanh(800.0 * g["kp_dist"])),
-            torch.zeros_like(g["depth_frac"]),
+        # 4. Continuous alignment-gated descent & sub-mm insertion funnel (no dead zone above rim).
+        h_start = cd + 0.018
+        descent_prog = torch.clamp((h_start - g["axial_h"]) / h_start, 0.0, 1.0)
+        r_insert = carry_gate * align_gate * (
+            2.0
+            + 10.0 * descent_prog
+            + 18.0 * g["depth_frac"]
+            + 10.0 * (1.0 - torch.tanh(60.0 * g["kp_dist"]))
+            + 8.0 * (1.0 - torch.tanh(250.0 * g["kp_dist"]))
         )
 
         # 5. Seated success bonus.
         r_success = 35.0 * g["is_success"].float()
 
-        # 6. Sim-only jamming force, side-plunge, velocity smoothness & tipped-plug penalties.
-        r_side_plunge = -2.0 * carry_gate * ((g["radial_err"] > 0.006) & (g["axial_h"] < cd - 0.001)).float()
-        r_force_pen = -0.04 * torch.clamp(g["contact_norm"] - 15.0, min=0.0)
+        # 6. Sim-only jamming force, near-socket side-plunge, velocity smoothness & tipped-plug penalties.
+        r_side_plunge = (
+            -2.5
+            * carry_gate
+            * near_sock.float()
+            * ((g["radial_err"] > 0.006) & (g["axial_h"] < cd - 0.001)).float()
+        )
+        # Bounded smooth force penalty: discourages >15 N jamming while preventing 1-substep PhysX spikes from bombing GAE.
+        excess_f = torch.clamp(g["contact_norm"] - 15.0, min=0.0)
+        r_force_pen = -6.0 * torch.tanh(excess_f / 40.0)
         dq = self.agent.robot.get_qvel()[:, :NUM_ARM_JOINTS]
-        r_smooth = -2e-4 * (dq * dq).sum(dim=-1)
+        r_smooth = -torch.clamp(2e-4 * (dq * dq).sum(dim=-1), max=2.0)
         r_drop = -2.0 * (g["plug_z"][:, 2] < 0.70).float()
 
         return (
-            r_reach + r_approach + r_open_approach + r_close + r_grasp + r_lift
+            r_reach + r_approach + r_open_approach + r_side_swipe + r_close + r_grasp + r_lift
             + r_align + r_insert + r_success
             + r_side_plunge + r_force_pen + r_smooth + r_drop
         )

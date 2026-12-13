@@ -150,7 +150,7 @@ def train(
     print(f"Device: {device} | sim_backend={sim_backend} | NUM_ENVS={num_envs} | Run dir: {run_dir}")
 
     actor_lr = 3e-4
-    actor_lr_min, actor_lr_max = 5e-5, 1e-3
+    actor_lr_min, actor_lr_max = 8e-5, 1e-3
     critic_lr_start, critic_lr_end = 5e-4, 1e-4
     agent = PPOAgent().to(device)
     actor_opt = torch.optim.Adam([*agent.actor_net.parameters(), agent.log_std], lr=actor_lr, eps=1e-5)
@@ -198,13 +198,13 @@ def train(
         max(256, batch_size // 24) if batch_size >= 256 else max(32, batch_size // 4)
     )
     mb_size = min(mb_size, batch_size)
-    update_epochs = 6
+    update_epochs = 5
     gamma, gae_lambda = 0.985, 0.95
-    ent_coef, clip_coef = 0.0, 0.2
+    ent_coef, clip_coef = 0.0008, 0.2
     actor_max_grad_norm, critic_max_grad_norm = 0.5, 1.0
     desired_kl = 0.015
-    hard_kl_cap = 0.045
-    v_min, v_max = -10.0, 180.0
+    hard_kl_cap = 0.035
+    v_min, v_max = -10.0, 260.0
     lpf_cutoff_range = (0.5, 1.0)
     advance_succ_thresh = 0.85
     min_stage_steps_for_advance = 2_500_000
@@ -225,7 +225,7 @@ def train(
         if global_step > 0 and stage_idx > start_stage:
             actor_opt.state.clear()
             agent.log_std.data.clamp_(min=-1.5)
-            actor_lr = max(actor_lr, 2e-4)
+            actor_lr = max(actor_lr, 1.2e-4)
             print(
                 f"Stage transition -> S{stage_idx+1}: cleared actor momentum, "
                 f"floored log_std >= -1.5, actor_lr={actor_lr:.2e}"
@@ -294,7 +294,10 @@ def train(
                 global_step += num_envs
                 stage_step += num_envs
                 stage_steps_this_session += num_envs
-                obs_norm.update(next_obs)
+                next_obs = torch.nan_to_num(next_obs, nan=0.0, posinf=0.0, neginf=0.0)
+                valid_obs = next_obs.abs().max(dim=-1).values < 20.0
+                if valid_obs.any():
+                    obs_norm.update(next_obs[valid_obs])
                 n_obs = obs_norm.normalize(next_obs)
                 obs_buf[step] = n_obs
                 done_buf[step] = next_done
@@ -304,16 +307,16 @@ def train(
                 act_buf[step] = action
                 logp_buf[step] = logprob
                 next_obs, reward, term, trunc, info = env.step(torch.clamp(action, -1.0, 1.0))
-                next_obs = next_obs.float()
-                rew_step = reward.float().clone()
-                rew_win_sum += float(reward.mean().item())
+                next_obs = torch.nan_to_num(next_obs.float(), nan=0.0, posinf=0.0, neginf=0.0)
+                rew_step = torch.nan_to_num(reward.float(), nan=0.0, posinf=4.0, neginf=-1.0).clamp(-2.0, 4.0)
+                rew_win_sum += float(rew_step.mean().item())
                 rew_win_steps += 1
                 done_flag = term | trunc
                 if done_flag.any() and "final_observation" in info:
                     trunc_mask = trunc.bool() & (~term.bool())
                     if trunc_mask.any():
                         with torch.no_grad():
-                            f_obs = info["final_observation"].float()
+                            f_obs = torch.nan_to_num(info["final_observation"].float(), nan=0.0, posinf=0.0, neginf=0.0)
                             f_val = torch.clamp(
                                 agent.critic(obs_norm.normalize(f_obs[trunc_mask])).squeeze(-1),
                                 v_min,
@@ -358,8 +361,8 @@ def train(
             b_obs = obs_buf.reshape(-1, TEACHER_STATE_DIM)
             b_act = act_buf.reshape(-1, NUM_ACTIONS)
             b_logp = logp_buf.reshape(-1)
-            b_adv = adv.reshape(-1)
-            b_ret = ret.reshape(-1)
+            b_adv = torch.clamp(torch.nan_to_num(adv.reshape(-1), nan=0.0, posinf=50.0, neginf=-50.0), -50.0, 50.0)
+            b_ret = torch.nan_to_num(ret.reshape(-1), nan=0.0, posinf=v_max, neginf=v_min)
             b_inds = np.arange(batch_size)
 
             kl_sum, kl_cnt, last_vloss = 0.0, 0, 0.0
@@ -378,14 +381,15 @@ def train(
 
                     # Critic ALWAYS updates even if actor hits hard KL cap.
                     v_loss = F.smooth_l1_loss(newval, b_ret[mb], beta=5.0)
-                    last_vloss = float(v_loss.item())
-                    critic_opt.zero_grad()
-                    v_loss.backward()
-                    nn.utils.clip_grad_norm_(agent.critic.parameters(), critic_max_grad_norm)
-                    critic_opt.step()
+                    if torch.isfinite(v_loss):
+                        last_vloss = float(v_loss.item())
+                        critic_opt.zero_grad()
+                        v_loss.backward()
+                        nn.utils.clip_grad_norm_(agent.critic.parameters(), critic_max_grad_norm)
+                        critic_opt.step()
 
                     if not actor_frozen:
-                        if approx_kl > hard_kl_cap:
+                        if (not math.isfinite(approx_kl)) or approx_kl > hard_kl_cap:
                             actor_frozen = True
                         else:
                             mb_adv = (b_adv[mb] - b_adv[mb].mean()) / (b_adv[mb].std() + 1e-8)
@@ -398,10 +402,11 @@ def train(
                                 - ent_coef * ent.mean()
                                 + bound_pen
                             )
-                            actor_opt.zero_grad()
-                            pg_loss.backward()
-                            nn.utils.clip_grad_norm_([*agent.actor_net.parameters(), agent.log_std], actor_max_grad_norm)
-                            actor_opt.step()
+                            if torch.isfinite(pg_loss):
+                                actor_opt.zero_grad()
+                                pg_loss.backward()
+                                nn.utils.clip_grad_norm_([*agent.actor_net.parameters(), agent.log_std], actor_max_grad_norm)
+                                actor_opt.step()
 
             mean_kl = kl_sum / max(1, kl_cnt)
             if mean_kl > desired_kl * 2.0 or actor_frozen:
