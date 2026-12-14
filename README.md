@@ -17,7 +17,7 @@ Evaluated on **`rj45` (`0.10 mm` radial clearance)** starting from home pose (`f
 | ![Non-RL Scripted IK Baseline](docs/media/rj45_demo_no_rl.gif) | ![Stage-1 RL Teacher Eval](docs/media/rj45_rl_teacher_eval.gif) |
 | Stalls at socket rim: `depth = 2.1 / 14.0 mm`, `kp_err = 11.90 mm` ([Full MP4](docs/media/rj45_demo_no_rl.mp4)) | **`3/3 (100.0%)`** seated: `depth = 14.0 mm`, `mean_kp_err = 0.13 mm` ([Full MP4](docs/media/rj45_rl_teacher_eval.mp4)) |
 
-*Overall `rj45` (`0.10 mm`, `full_home`) accuracy for [`pretrained/yam_rj45_teacher_s5_best.pt`](pretrained/yam_rj45_teacher_s5_best.pt): **`121/128 (94.53%)`** on Colab GPU and **`8/10 (80.0%)`** on local CPU `1000 Hz` (`9/10` at `500 Hz`) — see [CPU vs. GPU PhysX 5 Findings](docs/TECHNICAL_DESIGN.md#6-verification-benchmarks--cpu-vs-gpu-physx-5-analysis) for details.*
+*Overall `rj45` (`0.10 mm`, `full_home`) accuracy for [`pretrained/yam_rj45_teacher_s5_best.pt`](pretrained/yam_rj45_teacher_s5_best.pt): **`121/128 (94.53%)`** on Colab GPU and **`8/10 (80.0%)`** on local CPU `1000 Hz` (`9/10` at `500 Hz`, lower on CPU due to stricter `enable_pcm=False` SAT contact physics and Stage-1's privileged `contact_f` shift vs. GPU PCM training) — see [CPU vs. GPU PhysX 5 Findings](docs/TECHNICAL_DESIGN.md#6-verification-benchmarks--cpu-vs-gpu-physx-5-analysis) for details.*
 
 ---
 

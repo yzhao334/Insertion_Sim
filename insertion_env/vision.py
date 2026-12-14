@@ -80,7 +80,7 @@ class ResNetSpatialEncoder(nn.Module):
 
 
 class ResNetVisionPolicy(nn.Module):
-    """Dual-camera (wrist RGB-D + global RGB) ResNet-18 + SpatialSoftmax student policy."""
+    """Dual-camera (wrist RGB/RGB-D + global RGB) ResNet-18 + SpatialSoftmax student policy."""
 
     def __init__(
         self,
@@ -89,17 +89,26 @@ class ResNetVisionPolicy(nn.Module):
         pretrained: bool = True,
         wrist_in_channels: int = 3,
         use_global_cam: bool = True,
+        proprio_history_len: int = 1,
+        aux_dim: int = 6,
+        wrist_stop_at: str = "layer2",
+        action_head: str = "linear",
     ) -> None:
         super().__init__()
+        self.proprio_dim = int(proprio_dim)
         self.wrist_in_channels = int(wrist_in_channels)
         self.use_global_cam = bool(use_global_cam)
+        self.proprio_history_len = int(proprio_history_len)
+        self.aux_dim = int(aux_dim)
+        self.wrist_stop_at = str(wrist_stop_at)
+        self.action_head_type = str(action_head)
 
-        # Wrist camera keeps higher spatial resolution (layer3 on 128x128 -> 8x8 map, 64 keypoints).
+        # Wrist camera defaults to layer2 (16x16 on 128x128 RGB) for sharper 0.10mm SpatialSoftmax cues.
         self.wrist_enc = ResNetSpatialEncoder(
             in_channels=self.wrist_in_channels,
             num_keypoints=64,
             pretrained=pretrained,
-            stop_at_layer="layer3",
+            stop_at_layer=self.wrist_stop_at,
         )
         vis_dim = 128
 
@@ -112,11 +121,22 @@ class ResNetVisionPolicy(nn.Module):
             )
             vis_dim += 64
 
-        self.proprio_mlp = nn.Sequential(
-            nn.Linear(proprio_dim, 128),
-            nn.LayerNorm(128),
-            nn.SiLU(),
-        )
+        prop_in_dim = self.proprio_dim * self.proprio_history_len
+        if self.proprio_history_len > 1:
+            self.proprio_mlp = nn.Sequential(
+                nn.Linear(prop_in_dim, 256),
+                nn.LayerNorm(256),
+                nn.SiLU(),
+                nn.Linear(256, 128),
+                nn.LayerNorm(128),
+                nn.SiLU(),
+            )
+        else:
+            self.proprio_mlp = nn.Sequential(
+                nn.Linear(prop_in_dim, 128),
+                nn.LayerNorm(128),
+                nn.SiLU(),
+            )
         self.backbone = nn.Sequential(
             nn.Linear(vis_dim + 128, 256),
             nn.LayerNorm(256),
@@ -126,8 +146,7 @@ class ResNetVisionPolicy(nn.Module):
             nn.SiLU(),
         )
         self.action_head = nn.Linear(256, action_dim)
-        # Auxiliary 6D relative plug->socket translation (3) + socket z-axis (3).
-        self.aux_pose_head = nn.Linear(256, 6)
+        self.aux_pose_head = nn.Linear(256, self.aux_dim)
 
         self.register_buffer(
             "rgb_mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
@@ -149,13 +168,17 @@ class ResNetVisionPolicy(nn.Module):
         proprio: torch.Tensor,
         global_rgb: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if proprio.ndim == 3:
+            proprio = proprio.reshape(proprio.shape[0], -1)
         feats = [self.wrist_enc(self._norm_img(wrist_img))]
         if self.use_global_cam:
             assert global_rgb is not None, "global_rgb required when use_global_cam=True"
             feats.append(self.global_enc(self._norm_img(global_rgb)))
         feats.append(self.proprio_mlp(proprio))
         h = self.backbone(torch.cat(feats, dim=-1))
-        return torch.tanh(self.action_head(h)), self.aux_pose_head(h)
+        raw_act = self.action_head(h)
+        act = torch.tanh(raw_act) if self.action_head_type == "tanh" else torch.clamp(raw_act, -1.0, 1.0)
+        return act, self.aux_pose_head(h)
 
 
 class VisionStudentWrapper:
@@ -166,9 +189,13 @@ class VisionStudentWrapper:
         ckpt = torch.load(str(ckpt_path), map_location=self.device)
         self.use_global_cam = bool(ckpt.get("use_global_cam", True))
         self.wrist_in_channels = int(ckpt.get("wrist_in_channels", 3))
+        self.proprio_history_len = int(ckpt.get("proprio_history_len", 1))
+        self.aux_dim = int(ckpt.get("aux_dim", 6))
+        self.wrist_stop_at = str(ckpt.get("wrist_stop_at", "layer3"))
+        self.action_head_type = str(ckpt.get("action_head", "tanh"))
         self.proprio_mean = torch.as_tensor(ckpt["proprio_mean"], dtype=torch.float32, device=self.device)
         self.proprio_std = torch.clamp(
-            torch.as_tensor(ckpt["proprio_std"], dtype=torch.float32, device=self.device), min=1e-6
+            torch.as_tensor(ckpt["proprio_std"], dtype=torch.float32, device=self.device), min=1e-2
         )
         self.model = ResNetVisionPolicy(
             proprio_dim=len(self.proprio_mean),
@@ -176,9 +203,18 @@ class VisionStudentWrapper:
             pretrained=False,
             wrist_in_channels=self.wrist_in_channels,
             use_global_cam=self.use_global_cam,
+            proprio_history_len=self.proprio_history_len,
+            aux_dim=self.aux_dim,
+            wrist_stop_at=self.wrist_stop_at,
+            action_head=self.action_head_type,
         ).to(self.device)
         self.model.load_state_dict(ckpt["model_state_dict"])
         self.model.eval()
+        self._hist: Optional[torch.Tensor] = None
+
+    def reset(self) -> None:
+        """Clear temporal proprioception buffer between evaluation episodes."""
+        self._hist = None
 
     def __call__(
         self,
@@ -187,7 +223,15 @@ class VisionStudentWrapper:
         global_rgb: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         with torch.no_grad():
-            p_norm = (proprio.to(self.device) - self.proprio_mean) / self.proprio_std
+            p_norm = torch.clamp((proprio.to(self.device) - self.proprio_mean) / self.proprio_std, -10.0, 10.0)
+            if self.proprio_history_len > 1:
+                if self._hist is None or self._hist.shape[0] != p_norm.shape[0]:
+                    self._hist = p_norm.unsqueeze(1).expand(-1, self.proprio_history_len, -1).clone()
+                else:
+                    self._hist = torch.cat([self._hist[:, 1:, :], p_norm.unsqueeze(1)], dim=1)
+                prop_in = self._hist
+            else:
+                prop_in = p_norm
             g = global_rgb.to(self.device) if (self.use_global_cam and global_rgb is not None) else None
-            act, _ = self.model(wrist_img.to(self.device), p_norm, g)
+            act, _ = self.model(wrist_img.to(self.device), prop_in, g)
             return act

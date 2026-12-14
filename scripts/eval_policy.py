@@ -89,13 +89,17 @@ def evaluate(
     record_episodes: int = 1,
     max_steps: int = 350,
     pre_grasped: bool = False,
+    sim_backend: str = "cpu",
 ) -> None:
     register_all()
+    if sim_backend == "gpu" and not torch.cuda.is_available():
+        sim_backend = "cpu"
+    eval_device = "cuda" if (sim_backend == "gpu" and torch.cuda.is_available()) else "cpu"
     base_seed = int(np.random.SeedSequence().entropy % (2**31 - 1000)) if (seed is None or seed < 0) else int(seed)
     eff_clr = clearance_mm if clearance_mm is not None else CONNECTOR_SPECS[connector_type].default_clearance_mm
     sim_hz = 1000 if eff_clr <= 0.15 else 500
     lpf_range = (0.5, 1.0) if lpf_cutoff is None else (float(lpf_cutoff), float(lpf_cutoff))
-    print(f"Using base_seed={base_seed} | sim_freq={sim_hz} Hz | clearance={eff_clr:.2f} mm | lpf_range={lpf_range}")
+    print(f"Using base_seed={base_seed} | sim_backend={sim_backend} | sim_freq={sim_hz} Hz | clearance={eff_clr:.2f} mm | lpf_range={lpf_range}")
     if policy_arg == "scripted":
         succ = 0
         kps: List[float] = []
@@ -123,20 +127,20 @@ def evaluate(
     if policy_arg in ("zero", "random"):
         pass
     else:
-        ckpt = torch.load(policy_arg, map_location="cpu")
+        ckpt = torch.load(policy_arg, map_location=eval_device)
         if "model_state_dict" in ckpt and "proprio_mean" in ckpt:
             is_vision = True
-            student = VisionStudentWrapper(policy_arg, device="cpu")
+            student = VisionStudentWrapper(policy_arg, device=eval_device)
         else:
             teacher = TeacherMLP(
                 obs_dim=int(ckpt.get("obs_dim", TEACHER_STATE_DIM)),
                 act_dim=int(ckpt.get("act_dim", NUM_ACTIONS)),
                 action_head=str(ckpt.get("action_head", "tanh")),
-            )
+            ).to(eval_device)
             teacher.load_state_dict(ckpt["actor_state_dict"])
             teacher.eval()
-            obs_mean = torch.as_tensor(ckpt["obs_mean"], dtype=torch.float32)
-            obs_std = torch.clamp(torch.as_tensor(ckpt["obs_std"], dtype=torch.float32), min=1e-2)
+            obs_mean = torch.as_tensor(ckpt["obs_mean"], dtype=torch.float32, device=eval_device)
+            obs_std = torch.clamp(torch.as_tensor(ckpt["obs_std"], dtype=torch.float32, device=eval_device), min=1e-2)
 
     want_vis = is_vision or (record is not None) or (record_gif is not None)
     want_depth = is_vision and student is not None and student.wrist_in_channels == 4
@@ -153,7 +157,7 @@ def evaluate(
         obs_mode=obs_mode,
         control_mode="pd_joint_pos",
         render_mode="rgb_array" if (record is not None or record_gif is not None) else None,
-        sim_backend="cpu",
+        sim_backend=sim_backend,
         render_backend=("cuda" if torch.cuda.is_available() else "cpu") if want_vis else "none",
         connector_type=connector_type,
         clearance_mm=clearance_mm,
@@ -174,6 +178,8 @@ def evaluate(
     frames: List[np.ndarray] = []
     for ep in range(episodes):
         obs, _ = env.reset(seed=base_seed + ep)
+        if student is not None:
+            student.reset()
         ep_lpf = float(uw.lpf.cutoff_hz[0])
         ep_ok = False
         ever_ok = False
@@ -184,9 +190,9 @@ def evaluate(
         rec_this_ep = (record is not None or record_gif is not None) and (ep < record_episodes)
         for step_idx in range(max_steps):
             if policy_arg == "zero":
-                act = torch.zeros((1, NUM_ACTIONS), dtype=torch.float32)
+                act = torch.zeros((1, NUM_ACTIONS), dtype=torch.float32, device=eval_device)
             elif policy_arg == "random":
-                act = torch.from_numpy(rng.uniform(-0.25, 0.25, size=(1, NUM_ACTIONS)).astype(np.float32))
+                act = torch.from_numpy(rng.uniform(-0.25, 0.25, size=(1, NUM_ACTIONS)).astype(np.float32)).to(eval_device)
             elif is_vision:
                 assert student is not None
                 w_rgb = obs["sensor_data"]["wrist_cam"]["rgb"].permute(0, 3, 1, 2).float() / 255.0
@@ -201,7 +207,7 @@ def evaluate(
             else:
                 assert teacher is not None and obs_mean is not None and obs_std is not None
                 with torch.no_grad():
-                    state_vec = uw.get_teacher_state().float()
+                    state_vec = uw.get_teacher_state().float().to(eval_device)
                     act = teacher(torch.clamp((state_vec - obs_mean) / obs_std, -10.0, 10.0))
 
             obs, _, _, _, _ = env.step(act)
@@ -274,6 +280,7 @@ def main() -> None:
         action="store_true",
         help="Start episodes pre-grasped above the socket (Stage-1 curriculum mode).",
     )
+    parser.add_argument("--sim-backend", choices=("cpu", "gpu"), default="cpu")
     args = parser.parse_args()
 
     evaluate(
@@ -288,6 +295,7 @@ def main() -> None:
         record_episodes=args.record_episodes,
         max_steps=args.max_steps,
         pre_grasped=args.pre_grasped,
+        sim_backend=args.sim_backend,
     )
 
 
