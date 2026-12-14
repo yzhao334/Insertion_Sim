@@ -52,6 +52,12 @@ uv run python scripts/build_assets.py
 MPLCONFIGDIR=/tmp/mpl uv run python scripts/eval_policy.py \
   --policy pretrained/yam_rj45_teacher_s5_best.pt \
   --connector rj45 --episodes 10
+
+# 3. Record multi-episode evaluation video (MP4 + GIF) on CPU (requires Vulkan / mesa-vulkan-drivers)
+MPLCONFIGDIR=/tmp/mpl uv run python scripts/eval_policy.py \
+  --policy pretrained/yam_rj45_teacher_s5_best.pt \
+  --connector rj45 --episodes 3 --record-episodes 3 \
+  --record outputs/eval_rl_teacher.mp4 --record-gif outputs/eval_rl_teacher.gif
 ```
 
 *(Install `sudo apt install -y libvulkan1 mesa-vulkan-drivers` on CPU-only Linux/WSL2 if you want to record MP4/GIF videos with `--record`. See [`docs/TECHNICAL_DESIGN.md`](docs/TECHNICAL_DESIGN.md) for full CLI tools and Colab training guides.)*
