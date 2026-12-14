@@ -10,6 +10,7 @@ from typing import List, Optional
 import gymnasium as gym
 import imageio.v2 as imageio
 import numpy as np
+from PIL import Image
 import torch
 import torch.nn as nn
 
@@ -55,29 +56,58 @@ class TeacherMLP(nn.Module):
         return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
 
+def _save_gif(frames: List[np.ndarray], record_gif: Path, max_bytes: int = 5 * 1024 * 1024) -> None:
+    """Save compact quantized GIF (falling back to sparser frames if needed for size)."""
+    record_gif.parent.mkdir(parents=True, exist_ok=True)
+    for stride, dur_ms in ((2, 80), (3, 120), (4, 160)):
+        pil_f = [
+            Image.fromarray(fr).resize((480, 262), Image.Resampling.BILINEAR).quantize(colors=96)
+            for fr in frames[::stride]
+        ]
+        pil_f[0].save(
+            record_gif,
+            save_all=True,
+            append_images=pil_f[1:],
+            duration=dur_ms,
+            loop=0,
+            optimize=True,
+        )
+        if record_gif.stat().st_size <= max_bytes:
+            break
+    print(f"Saved GIF {record_gif} ({record_gif.stat().st_size / (1024 * 1024):.2f} MB)")
+
+
 def evaluate(
     policy_arg: str,
     connector_type: str,
     clearance_mm: Optional[float],
-    lpf_cutoff: float,
+    lpf_cutoff: Optional[float],
     episodes: int,
     seed: Optional[int],
     record: Optional[Path],
+    record_gif: Optional[Path] = None,
+    record_episodes: int = 1,
+    max_steps: int = 350,
     pre_grasped: bool = False,
 ) -> None:
     register_all()
     base_seed = int(np.random.SeedSequence().entropy % (2**31 - 1000)) if (seed is None or seed < 0) else int(seed)
-    print(f"Using base_seed={base_seed}")
+    eff_clr = clearance_mm if clearance_mm is not None else CONNECTOR_SPECS[connector_type].default_clearance_mm
+    sim_hz = 1000 if eff_clr <= 0.15 else 500
+    lpf_range = (0.5, 1.0) if lpf_cutoff is None else (float(lpf_cutoff), float(lpf_cutoff))
+    print(f"Using base_seed={base_seed} | sim_freq={sim_hz} Hz | clearance={eff_clr:.2f} mm | lpf_range={lpf_range}")
     if policy_arg == "scripted":
         succ = 0
         kps: List[float] = []
+        demo_lpf = 0.75 if lpf_cutoff is None else float(lpf_cutoff)
         for ep in range(episodes):
             ok, kp_mm, depth_mm, peak_f = run_demo(
                 connector_type=connector_type,
                 clearance_mm=clearance_mm,
-                lpf_cutoff_hz=lpf_cutoff,
+                lpf_cutoff_hz=demo_lpf,
                 seed=base_seed + ep,
                 record_path=record if ep == 0 else None,
+                record_gif_path=record_gif if ep == 0 else None,
             )
             succ += int(ok)
             kps.append(kp_mm)
@@ -108,7 +138,7 @@ def evaluate(
             obs_mean = torch.as_tensor(ckpt["obs_mean"], dtype=torch.float32)
             obs_std = torch.clamp(torch.as_tensor(ckpt["obs_std"], dtype=torch.float32), min=1e-2)
 
-    want_vis = is_vision or (record is not None)
+    want_vis = is_vision or (record is not None) or (record_gif is not None)
     want_depth = is_vision and student is not None and student.wrist_in_channels == 4
     if want_vis and not _has_vulkan():
         raise RuntimeError(
@@ -122,27 +152,37 @@ def evaluate(
         num_envs=1,
         obs_mode=obs_mode,
         control_mode="pd_joint_pos",
-        render_mode="rgb_array" if record is not None else None,
+        render_mode="rgb_array" if (record is not None or record_gif is not None) else None,
         sim_backend="cpu",
         render_backend=("cuda" if torch.cuda.is_available() else "cpu") if want_vis else "none",
         connector_type=connector_type,
         clearance_mm=clearance_mm,
-        lpf_cutoff_range=(lpf_cutoff, lpf_cutoff),
+        sim_freq=sim_hz,
+        lpf_cutoff_range=lpf_range,
         mixed_reset_prob=1.0 if pre_grasped else 0.0,
     )
     uw = env.unwrapped
     rng = np.random.default_rng(base_seed)
+    policy_label = (
+        policy_arg
+        if policy_arg in ("zero", "random")
+        else ("Vision Student" if is_vision else "RL Teacher")
+    )
 
     succ = 0
     kps: List[float] = []
     frames: List[np.ndarray] = []
     for ep in range(episodes):
         obs, _ = env.reset(seed=base_seed + ep)
+        ep_lpf = float(uw.lpf.cutoff_hz[0])
         ep_ok = False
+        ever_ok = False
         ep_kp = 999.0
         ep_depth = 0.0
         peak_f = 0.0
-        for step_idx in range(320):
+        seated_frames_rec = 0
+        rec_this_ep = (record is not None or record_gif is not None) and (ep < record_episodes)
+        for step_idx in range(max_steps):
             if policy_arg == "zero":
                 act = torch.zeros((1, NUM_ACTIONS), dtype=torch.float32)
             elif policy_arg == "random":
@@ -170,20 +210,30 @@ def evaluate(
             ep_depth = float(ev["insert_depth_mm"][0])
             f_n = float(ev["contact_force_n"][0])
             peak_f = max(peak_f, f_n)
-            if bool(ev["success"][0]):
-                ep_ok = True
-            if record is not None and ep == 0 and (step_idx % 2 == 0):
+            cur_ok = bool(ev["success"][0])
+            ep_ok = cur_ok
+            if cur_ok:
+                ever_ok = True
+            if rec_this_ep and (step_idx % 2 == 0) and seated_frames_rec < 20:
+                if cur_ok:
+                    seated_frames_rec += 1
+                else:
+                    seated_frames_rec = 0
                 main_rgb = env.render()[0].cpu().numpy()
                 w_rgb_np = obs["sensor_data"]["wrist_cam"]["rgb"][0].cpu().numpy()
                 g_rgb_np = obs["sensor_data"]["global_cam"]["rgb"][0].cpu().numpy()
+                ep_prefix = f"Ep {ep+1}/{record_episodes} | " if record_episodes > 1 else ""
                 hud = (
-                    f"{connector_type.upper()} | LPF={lpf_cutoff:.1f}Hz | kp={ep_kp:4.1f}mm | "
-                    f"F={f_n:4.1f}N | {'SEATED' if ep_ok else Path(policy_arg).name}"
+                    f"{ep_prefix}{connector_type.upper()} {eff_clr:.2f}mm | LPF={ep_lpf:.2f}Hz | "
+                    f"kp={ep_kp:4.1f}mm | F={f_n:4.1f}N | {'SEATED' if cur_ok else policy_label}"
                 )
-                frames.append(compose_video_frame(main_rgb, w_rgb_np, g_rgb_np, hud, highlight=ep_ok))
+                frames.append(compose_video_frame(main_rgb, w_rgb_np, g_rgb_np, hud, highlight=cur_ok))
         succ += int(ep_ok)
         kps.append(ep_kp)
-        print(f"Episode {ep+1}/{episodes}: success={ep_ok}, kp_dist={ep_kp:.2f} mm, depth={ep_depth:.1f} mm, peak_F={peak_f:.1f} N")
+        print(
+            f"Episode {ep+1}/{episodes}: success={ep_ok} (ever={ever_ok}), LPF={ep_lpf:.2f} Hz, "
+            f"kp_dist={ep_kp:.2f} mm, depth={ep_depth:.1f} mm, peak_F={peak_f:.1f} N"
+        )
 
     env.close()
     if record is not None and frames:
@@ -192,6 +242,8 @@ def evaluate(
             for fr in frames:
                 w.append_data(fr)
         print(f"Saved MP4 {record}")
+    if record_gif is not None and frames:
+        _save_gif(frames, record_gif)
     print(f"Summary ({policy_arg}): success_rate={succ}/{episodes} ({100.0*succ/episodes:.1f}%), mean_kp_err={np.mean(kps):.2f} mm")
 
 
@@ -200,7 +252,12 @@ def main() -> None:
     parser.add_argument("--policy", type=str, default="scripted")
     parser.add_argument("--connector", choices=tuple(CONNECTOR_SPECS.keys()), default="rj45")
     parser.add_argument("--clearance-mm", type=float, default=None)
-    parser.add_argument("--lpf-cutoff", type=float, default=1.0)
+    parser.add_argument(
+        "--lpf-cutoff",
+        type=float,
+        default=None,
+        help="Fixed LPF cutoff in Hz; omit to randomize (0.5, 1.0) Hz per episode (training parity).",
+    )
     parser.add_argument("--episodes", type=int, default=5)
     parser.add_argument(
         "--seed",
@@ -209,6 +266,9 @@ def main() -> None:
         help="Base RNG seed for reproducible rollouts; omit (or pass -1) for a fresh random seed each run.",
     )
     parser.add_argument("--record", type=Path, default=None)
+    parser.add_argument("--record-gif", type=Path, default=None)
+    parser.add_argument("--record-episodes", type=int, default=1)
+    parser.add_argument("--max-steps", type=int, default=350)
     parser.add_argument(
         "--pre-grasped",
         action="store_true",
@@ -224,6 +284,9 @@ def main() -> None:
         episodes=args.episodes,
         seed=args.seed,
         record=args.record,
+        record_gif=args.record_gif,
+        record_episodes=args.record_episodes,
+        max_steps=args.max_steps,
         pre_grasped=args.pre_grasped,
     )
 

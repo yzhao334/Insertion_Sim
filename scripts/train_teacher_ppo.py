@@ -150,7 +150,7 @@ def train(
     print(f"Device: {device} | sim_backend={sim_backend} | NUM_ENVS={num_envs} | Run dir: {run_dir}")
 
     actor_lr = 3e-4
-    actor_lr_min, actor_lr_max = 8e-5, 1e-3
+    actor_lr_min, actor_lr_max = 2.5e-5, 1e-3
     critic_lr_start, critic_lr_end = 5e-4, 1e-4
     agent = PPOAgent().to(device)
     actor_opt = torch.optim.Adam([*agent.actor_net.parameters(), agent.log_std], lr=actor_lr, eps=1e-5)
@@ -222,14 +222,28 @@ def train(
         stage_step = stage_step_resume if stage_idx == start_stage else 0
         if stage_step >= stage_budget:
             continue
+        is_polish_stage = (stage_idx == len(clearances) - 1) and (clear_mm <= 0.15)
+        stage_ent_coef = 0.0001 if is_polish_stage else (0.0003 if clear_mm <= 0.15 else ent_coef)
+        stage_desired_kl = 0.010 if is_polish_stage else desired_kl
+
         if global_step > 0 and stage_idx > start_stage:
-            actor_opt.state.clear()
-            agent.log_std.data.clamp_(min=-1.5)
-            actor_lr = max(actor_lr, 1.2e-4)
-            print(
-                f"Stage transition -> S{stage_idx+1}: cleared actor momentum, "
-                f"floored log_std >= -1.5, actor_lr={actor_lr:.2e}"
-            )
+            prev_clear_mm = clearances[stage_idx - 1]
+            if clear_mm < prev_clear_mm - 1e-6:
+                actor_opt.state.clear()
+                agent.log_std.data.clamp_(min=-1.5)
+                actor_lr = max(actor_lr, 1.2e-4)
+                print(
+                    f"Stage transition -> S{stage_idx+1} ({prev_clear_mm:.2f}->{clear_mm:.2f}mm): "
+                    f"cleared actor momentum, floored log_std >= -1.5, actor_lr={actor_lr:.2e}"
+                )
+            else:
+                if is_polish_stage:
+                    actor_lr = min(actor_lr, 8e-5)
+                print(
+                    f"Stage transition -> S{stage_idx+1} (same clearance {clear_mm:.2f}mm): "
+                    f"preserved actor momentum & log_std, actor_lr={actor_lr:.2e}, "
+                    f"ent_coef={stage_ent_coef:.4f}, desired_kl={stage_desired_kl:.3f}"
+                )
 
         sim_hz = 1000 if clear_mm <= 0.15 else 500
         env = ManiSkillVectorEnv(
@@ -272,7 +286,12 @@ def train(
         num_updates = max(1, (stage_budget - stage_step) // batch_size)
         ep_acc = {"rew": 0.0, "grasp": 0.0, "depth": 0.0, "kp": 0.0, "succ": 0.0, "cnt": 0}
         rew_win_sum, rew_win_steps = 0.0, 0
+        stage_best_path = run_dir / f"teacher_s{stage_idx+1}_best.pt"
         stage_best_score = -1e9
+        if stage_idx == start_stage and stage_best_path.exists():
+            sb_ck = torch.load(stage_best_path, map_location="cpu")
+            if int(sb_ck.get("stage_idx", -1)) == stage_idx:
+                stage_best_score = float(sb_ck.get("stage_best_score", sb_ck.get("best_eval_score", -1e9)))
         consec_high_succ = 0
         stage_steps_this_session = 0
         print(
@@ -399,7 +418,7 @@ def train(
                                     -mb_adv * ratio,
                                     -mb_adv * torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef),
                                 ).mean()
-                                - ent_coef * ent.mean()
+                                - stage_ent_coef * ent.mean()
                                 + bound_pen
                             )
                             if torch.isfinite(pg_loss):
@@ -409,15 +428,16 @@ def train(
                                 actor_opt.step()
 
             mean_kl = kl_sum / max(1, kl_cnt)
-            if mean_kl > desired_kl * 2.0 or actor_frozen:
+            if mean_kl > stage_desired_kl * 2.0 or actor_frozen:
                 actor_lr = max(actor_lr_min, actor_lr / 1.5)
-            elif mean_kl < desired_kl * 0.5:
+            elif mean_kl < stage_desired_kl * 0.5:
                 actor_lr = min(actor_lr_max, actor_lr * 1.2)
 
             updates_in_run += 1
             hit_max = max_updates > 0 and updates_in_run >= max_updates
             if upd % log_every == 0 or upd == num_updates or hit_max:
-                if ep_acc["cnt"] > 0:
+                has_ep_metrics = ep_acc["cnt"] > 0
+                if has_ep_metrics:
                     c = ep_acc["cnt"]
                     mean_rew = ep_acc["rew"] / c
                     grasp_rate = ep_acc["grasp"] / c
@@ -468,18 +488,19 @@ def train(
                     "global_step": global_step,
                     "stage_idx": stage_idx,
                     "stage_step": stage_step,
-                    "best_eval_score": max(best_eval_score, score),
+                    "best_eval_score": max(best_eval_score, score) if has_ep_metrics else best_eval_score,
+                    "stage_best_score": max(stage_best_score, score) if has_ep_metrics else stage_best_score,
                 }
                 torch.save(payload, ckpt_latest)
-                if score > best_eval_score:
+                if has_ep_metrics and score > best_eval_score:
                     best_eval_score = score
                     torch.save(payload, ckpt_best)
                     _snapshot_code(run_dir)
-                if score > stage_best_score:
+                if has_ep_metrics and score > stage_best_score:
                     stage_best_score = score
-                    torch.save(payload, run_dir / f"teacher_s{stage_idx+1}_best.pt")
+                    torch.save(payload, stage_best_path)
 
-                if stage_idx < len(clearances) - 1 and stage_step >= min_stage_steps_for_advance:
+                if has_ep_metrics and stage_idx < len(clearances) - 1 and stage_step >= min_stage_steps_for_advance:
                     if succ_rate >= advance_succ_thresh:
                         consec_high_succ += 1
                     else:

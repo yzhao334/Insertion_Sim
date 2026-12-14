@@ -174,6 +174,8 @@ def run_demo(
         )
 
     spec = CONNECTOR_SPECS[connector_type]
+    eff_clr = clearance_mm if clearance_mm is not None else spec.default_clearance_mm
+    sim_hz = 1000 if eff_clr <= 0.15 else 500
     env = gym.make(
         "YamConnectorInsertion-v1",
         num_envs=1,
@@ -184,6 +186,7 @@ def run_demo(
         render_backend=("cuda" if torch.cuda.is_available() else "cpu") if want_render else "none",
         connector_type=connector_type,
         clearance_mm=clearance_mm,
+        sim_freq=sim_hz,
         lpf_cutoff_range=(lpf_cutoff_hz, lpf_cutoff_hz),
         mixed_reset_prob=0.0,
         socket_yaw_deg=25.0,
@@ -339,8 +342,8 @@ def run_demo(
             w_rgb = obs["sensor_data"]["wrist_cam"]["rgb"][0].cpu().numpy()
             g_rgb = obs["sensor_data"]["global_cam"]["rgb"][0].cpu().numpy()
             hud = (
-                f"{connector_type.upper()} | LPF={lpf_cutoff_hz:.1f}Hz | kp={final_kp_mm:4.1f}mm | "
-                f"F={f_n:4.1f}N | {'SEATED' if inserted_ok else phase}"
+                f"No-RL IK | {connector_type.upper()} {eff_clr:.2f}mm | LPF={lpf_cutoff_hz:.2f}Hz | "
+                f"kp={final_kp_mm:4.1f}mm | F={f_n:4.1f}N | {'SEATED' if inserted_ok else phase}"
             )
             frames.append(compose_video_frame(main_rgb, w_rgb, g_rgb, hud, highlight=inserted_ok))
 
@@ -357,9 +360,23 @@ def run_demo(
         print(f"Saved MP4 {record_path}")
     if record_gif_path and frames:
         record_gif_path.parent.mkdir(parents=True, exist_ok=True)
-        pil_f = [Image.fromarray(fr).resize((528, 288)).quantize(colors=96) for fr in frames[::2]]
-        pil_f[0].save(record_gif_path, save_all=True, append_images=pil_f[1:], duration=80, loop=0, optimize=True)
-        print(f"Saved GIF {record_gif_path}")
+        max_bytes = 5 * 1024 * 1024
+        for stride, dur_ms in ((2, 80), (3, 120), (4, 160)):
+            pil_f = [
+                Image.fromarray(fr).resize((480, 262), Image.Resampling.BILINEAR).quantize(colors=96)
+                for fr in frames[::stride]
+            ]
+            pil_f[0].save(
+                record_gif_path,
+                save_all=True,
+                append_images=pil_f[1:],
+                duration=dur_ms,
+                loop=0,
+                optimize=True,
+            )
+            if record_gif_path.stat().st_size <= max_bytes:
+                break
+        print(f"Saved GIF {record_gif_path} ({record_gif_path.stat().st_size / (1024 * 1024):.2f} MB)")
 
     print(
         f"Demo ({connector_type}, clear={uw.clearance_mm:.2f}mm, LPF={lpf_cutoff_hz:.1f}Hz, seed={seed}): "
