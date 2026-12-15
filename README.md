@@ -1,6 +1,6 @@
 # Insertion Sim
 
-Robot learning simulation in **ManiSkill3 (SAPIEN / PhysX 5)** for sub-millimeter PCB connector insertion (**RJ45**, **Molex**, **USB-C**) using a table-mounted **I2RT YAM Pro** 6-DOF arm with a `linear_4310` parallel gripper, wrist-mounted **Intel RealSense D405** + fixed global cameras, randomized plug/socket poses, and a realistic **0.5–1.0 Hz low-pass filtered** motion interface.
+Robot learning simulation in **ManiSkill3 (SAPIEN / PhysX 5)** for sub-millimeter PCB connector insertion (**RJ45**, **Molex**, **USB-C**) using a table-mounted **I2RT YAM Pro** 6-DOF arm with a `linear_4310` parallel gripper, wrist-mounted **Intel RealSense D405** + fixed global cameras, randomized plug/socket poses, and a realistic **0.5–1.0 Hz low-pass filtered** motion interface. Currently, pretrained policies are only available for **RJ45** (`Molex` and `USB-C` training has not finished yet).
 
 > *This project was created with the assistance of **Antigravity**.*
 
@@ -52,9 +52,10 @@ git clone --depth 1 --filter=blob:none --sparse https://github.com/google-deepmi
 git -C reference/mujoco_menagerie sparse-checkout set i2rt_yam
 uv sync && uv run python scripts/build_assets.py
 
-# 2. Evaluate Stage-2 Vision Student on local CPU (1000 Hz, 0.5-1.0 Hz LPF)
-MPLCONFIGDIR=/tmp/mpl uv run python scripts/eval_policy.py \
-  --policy pretrained/yam_rj45_vision_student_best.pt --connector rj45 --episodes 10
+# 2. Evaluate on local CPU (1000 Hz, 0.5-1.0 Hz LPF) — eval_policy.py auto-detects
+#    Teacher vs. Vision Student (plus contact_f masking & camera/state mode) from the .pt file:
+MPLCONFIGDIR=/tmp/mpl uv run python scripts/eval_policy.py --policy pretrained/yam_rj45_vision_student_best.pt --connector rj45 --episodes 10
+MPLCONFIGDIR=/tmp/mpl uv run python scripts/eval_policy.py --policy pretrained/yam_rj45_teacher_forcefree_best.pt --connector rj45 --episodes 10  # headless state mode, no Vulkan needed
 
 # 3. Record 5 diverse random poses (stopped 1.0s after seating; requires Vulkan / mesa-vulkan-drivers)
 MPLCONFIGDIR=/tmp/mpl uv run python scripts/eval_policy.py \
