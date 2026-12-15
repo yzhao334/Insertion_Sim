@@ -25,10 +25,10 @@ MPLCONFIGDIR=/tmp/mpl uv run python scripts/eval_policy.py \
   --policy pretrained/yam_rj45_vision_student_best.pt \
   --connector rj45 --episodes 20 --seed 0
 
-# 2. Record a 3-episode Vision Student video (MP4 + GIF, requires Vulkan / mesa-vulkan-drivers)
+# 2. Record a 5-episode multi-pose Vision Student video (stopped 1.0s after seating; requires Vulkan)
 MPLCONFIGDIR=/tmp/mpl uv run python scripts/eval_policy.py \
   --policy pretrained/yam_rj45_vision_student_best.pt \
-  --connector rj45 --episodes 3 --record-episodes 3 --seed 0 \
+  --connector rj45 --seeds 3,4,8,11,19 --record-episodes 5 --post-success-sec 1.0 \
   --record outputs/eval_vision_student.mp4 --record-gif outputs/eval_vision_student.gif
 
 # 3. Asymmetric Force-Free Teacher CPU benchmark & 3-mode GPU/CPU diagnostic

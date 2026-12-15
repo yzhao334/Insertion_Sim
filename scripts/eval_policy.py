@@ -57,11 +57,20 @@ class TeacherMLP(nn.Module):
 
 
 def _save_gif(frames: List[np.ndarray], record_gif: Path, max_bytes: int = 5 * 1024 * 1024) -> None:
-    """Save compact quantized GIF (falling back to sparser frames if needed for size)."""
+    """Save compact quantized GIF (falling back to sparser/smaller frames if needed for size)."""
     record_gif.parent.mkdir(parents=True, exist_ok=True)
-    for stride, dur_ms in ((2, 80), (3, 120), (4, 160)):
+    attempts = [
+        (2, 80, (480, 262)),
+        (3, 120, (480, 262)),
+        (4, 160, (480, 262)),
+        (5, 200, (480, 262)),
+        (4, 160, (400, 218)),
+        (5, 200, (400, 218)),
+        (6, 240, (384, 210)),
+    ]
+    for stride, dur_ms, size_wh in attempts:
         pil_f = [
-            Image.fromarray(fr).resize((480, 262), Image.Resampling.BILINEAR).quantize(colors=96)
+            Image.fromarray(fr).resize(size_wh, Image.Resampling.BILINEAR).quantize(colors=96)
             for fr in frames[::stride]
         ]
         pil_f[0].save(
@@ -90,16 +99,20 @@ def evaluate(
     max_steps: int = 350,
     pre_grasped: bool = False,
     sim_backend: str = "cpu",
+    seeds: Optional[str] = None,
+    post_success_sec: float = 1.0,
 ) -> None:
     register_all()
     if sim_backend == "gpu" and not torch.cuda.is_available():
         sim_backend = "cpu"
     eval_device = "cuda" if (sim_backend == "gpu" and torch.cuda.is_available()) else "cpu"
     base_seed = int(np.random.SeedSequence().entropy % (2**31 - 1000)) if (seed is None or seed < 0) else int(seed)
+    seed_list = [int(s.strip()) for s in seeds.split(",") if s.strip()] if seeds else [base_seed + i for i in range(episodes)]
+    episodes = len(seed_list)
     eff_clr = clearance_mm if clearance_mm is not None else CONNECTOR_SPECS[connector_type].default_clearance_mm
     sim_hz = 1000 if eff_clr <= 0.15 else 500
     lpf_range = (0.5, 1.0) if lpf_cutoff is None else (float(lpf_cutoff), float(lpf_cutoff))
-    print(f"Using base_seed={base_seed} | sim_backend={sim_backend} | sim_freq={sim_hz} Hz | clearance={eff_clr:.2f} mm | lpf_range={lpf_range}")
+    print(f"Using seeds={seed_list} | sim_backend={sim_backend} | sim_freq={sim_hz} Hz | clearance={eff_clr:.2f} mm | lpf_range={lpf_range}")
     if policy_arg == "scripted":
         succ = 0
         kps: List[float] = []
@@ -178,9 +191,10 @@ def evaluate(
     kps: List[float] = []
     peak_fs: List[float] = []
     f100s: List[float] = []
+    post_succ_limit = max(1, int(round(post_success_sec * 50)))
     frames: List[np.ndarray] = []
     for ep in range(episodes):
-        obs, _ = env.reset(seed=base_seed + ep)
+        obs, _ = env.reset(seed=seed_list[ep])
         if student is not None:
             student.reset()
         ep_lpf = float(uw.lpf.cutoff_hz[0])
@@ -190,7 +204,8 @@ def evaluate(
         ep_depth = 0.0
         peak_f = 0.0
         step_forces: List[float] = []
-        seated_frames_rec = 0
+        ever_seated_rec = False
+        post_succ_steps = 0
         rec_this_ep = (record is not None or record_gif is not None) and (ep < record_episodes)
         for step_idx in range(max_steps):
             if policy_arg == "zero":
@@ -228,11 +243,10 @@ def evaluate(
             ep_ok = cur_ok
             if cur_ok:
                 ever_ok = True
-            if rec_this_ep and (step_idx % 2 == 0) and seated_frames_rec < 20:
-                if cur_ok:
-                    seated_frames_rec += 1
-                else:
-                    seated_frames_rec = 0
+                ever_seated_rec = True
+            if ever_seated_rec:
+                post_succ_steps += 1
+            if rec_this_ep and (step_idx % 2 == 0) and post_succ_steps <= post_succ_limit:
                 main_rgb = env.render()[0].cpu().numpy()
                 w_rgb_np = obs["sensor_data"]["wrist_cam"]["rgb"][0].cpu().numpy()
                 g_rgb_np = obs["sensor_data"]["global_cam"]["rgb"][0].cpu().numpy()
@@ -301,6 +315,8 @@ def main() -> None:
         help="Start episodes pre-grasped above the socket (Stage-1 curriculum mode).",
     )
     parser.add_argument("--sim-backend", choices=("cpu", "gpu"), default="cpu")
+    parser.add_argument("--seeds", type=str, default=None, help="Optional comma-separated explicit episode seeds.")
+    parser.add_argument("--post-success-sec", type=float, default=1.0, help="Seconds to keep recording each episode after first reaching success.")
     args = parser.parse_args()
 
     evaluate(
@@ -316,6 +332,8 @@ def main() -> None:
         max_steps=args.max_steps,
         pre_grasped=args.pre_grasped,
         sim_backend=args.sim_backend,
+        seeds=args.seeds,
+        post_success_sec=args.post_success_sec,
     )
 
 
