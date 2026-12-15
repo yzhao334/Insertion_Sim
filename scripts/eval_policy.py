@@ -141,6 +141,7 @@ def evaluate(
             teacher.eval()
             obs_mean = torch.as_tensor(ckpt["obs_mean"], dtype=torch.float32, device=eval_device)
             obs_std = torch.clamp(torch.as_tensor(ckpt["obs_std"], dtype=torch.float32, device=eval_device), min=1e-2)
+            mask_force = bool(ckpt.get("mask_actor_contact_force", False))
 
     want_vis = is_vision or (record is not None) or (record_gif is not None)
     want_depth = is_vision and student is not None and student.wrist_in_channels == 4
@@ -175,6 +176,8 @@ def evaluate(
 
     succ = 0
     kps: List[float] = []
+    peak_fs: List[float] = []
+    f100s: List[float] = []
     frames: List[np.ndarray] = []
     for ep in range(episodes):
         obs, _ = env.reset(seed=base_seed + ep)
@@ -186,6 +189,7 @@ def evaluate(
         ep_kp = 999.0
         ep_depth = 0.0
         peak_f = 0.0
+        step_forces: List[float] = []
         seated_frames_rec = 0
         rec_this_ep = (record is not None or record_gif is not None) and (ep < record_episodes)
         for step_idx in range(max_steps):
@@ -208,7 +212,10 @@ def evaluate(
                 assert teacher is not None and obs_mean is not None and obs_std is not None
                 with torch.no_grad():
                     state_vec = uw.get_teacher_state().float().to(eval_device)
-                    act = teacher(torch.clamp((state_vec - obs_mean) / obs_std, -10.0, 10.0))
+                    sn = torch.clamp((state_vec - obs_mean) / obs_std, -10.0, 10.0)
+                    if mask_force:
+                        sn[..., -3:] = 0.0
+                    act = teacher(sn)
 
             obs, _, _, _, _ = env.step(act)
             ev = uw.evaluate()
@@ -216,6 +223,7 @@ def evaluate(
             ep_depth = float(ev["insert_depth_mm"][0])
             f_n = float(ev["contact_force_n"][0])
             peak_f = max(peak_f, f_n)
+            step_forces.append(f_n)
             cur_ok = bool(ev["success"][0])
             ep_ok = cur_ok
             if cur_ok:
@@ -234,11 +242,20 @@ def evaluate(
                     f"kp={ep_kp:4.1f}mm | F={f_n:4.1f}N | {'SEATED' if cur_ok else policy_label}"
                 )
                 frames.append(compose_video_frame(main_rgb, w_rgb_np, g_rgb_np, hud, highlight=cur_ok))
+        if len(step_forces) >= 5:
+            f_arr = np.asarray(step_forces, dtype=np.float32)
+            f_100ms = float(np.convolve(f_arr, np.ones(5, dtype=np.float32) / 5.0, mode="valid").max())
+        elif step_forces:
+            f_100ms = float(np.mean(step_forces))
+        else:
+            f_100ms = 0.0
         succ += int(ep_ok)
         kps.append(ep_kp)
+        peak_fs.append(peak_f)
+        f100s.append(f_100ms)
         print(
             f"Episode {ep+1}/{episodes}: success={ep_ok} (ever={ever_ok}), LPF={ep_lpf:.2f} Hz, "
-            f"kp_dist={ep_kp:.2f} mm, depth={ep_depth:.1f} mm, peak_F={peak_f:.1f} N"
+            f"kp_dist={ep_kp:.2f} mm, depth={ep_depth:.1f} mm, peak_F={peak_f:.1f} N, F_100ms={f_100ms:.1f} N"
         )
 
     env.close()
@@ -250,7 +267,10 @@ def evaluate(
         print(f"Saved MP4 {record}")
     if record_gif is not None and frames:
         _save_gif(frames, record_gif)
-    print(f"Summary ({policy_arg}): success_rate={succ}/{episodes} ({100.0*succ/episodes:.1f}%), mean_kp_err={np.mean(kps):.2f} mm")
+    print(
+        f"Summary ({policy_arg}): success_rate={succ}/{episodes} ({100.0*succ/episodes:.1f}%), "
+        f"mean_kp_err={np.mean(kps):.2f} mm, mean_peak_F={np.mean(peak_fs):.1f} N, mean_F_100ms={np.mean(f100s):.1f} N"
+    )
 
 
 def main() -> None:

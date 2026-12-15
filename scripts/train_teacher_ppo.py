@@ -60,8 +60,14 @@ def _layer_init(layer: nn.Linear, std: float = math.sqrt(2.0)) -> nn.Linear:
 class PPOAgent(nn.Module):
     """Split actor-critic MLP matching TeacherMLP inference checkpoints."""
 
-    def __init__(self, obs_dim: int = TEACHER_STATE_DIM, act_dim: int = NUM_ACTIONS) -> None:
+    def __init__(
+        self,
+        obs_dim: int = TEACHER_STATE_DIM,
+        act_dim: int = NUM_ACTIONS,
+        mask_actor_contact_force: bool = False,
+    ) -> None:
         super().__init__()
+        self.mask_actor_contact_force = mask_actor_contact_force
         self.actor_net = nn.Sequential(
             _layer_init(nn.Linear(obs_dim, 256)),
             nn.SiLU(),
@@ -83,7 +89,11 @@ class PPOAgent(nn.Module):
         self.log_std = nn.Parameter(torch.full((1, act_dim), -0.9))
 
     def get_action_and_value(self, x: torch.Tensor, action: Optional[torch.Tensor] = None):
-        mean = self.actor_net(x)
+        actor_in = x
+        if self.mask_actor_contact_force:
+            actor_in = x.clone()
+            actor_in[..., -3:] = 0.0
+        mean = self.actor_net(actor_in)
         std = torch.exp(torch.clamp(self.log_std, -3.0, 0.2)).expand_as(mean)
         dist = Normal(mean, std)
         if action is None:
@@ -121,6 +131,8 @@ def train(
     log_every: int,
     max_updates: int,
     sim_backend: str,
+    mask_actor_contact_force: bool = False,
+    init_from: Optional[Path] = None,
 ) -> None:
     if not (len(clearances) == len(pre_probs) == len(hover_probs) == len(stage_fracs)):
         raise ValueError("clearances, pre_probs, hover_probs, and stage_fracs must have equal length.")
@@ -149,10 +161,10 @@ def train(
     ckpt_best = run_dir / "teacher_best.pt"
     print(f"Device: {device} | sim_backend={sim_backend} | NUM_ENVS={num_envs} | Run dir: {run_dir}")
 
-    actor_lr = 3e-4
+    actor_lr = 1e-4 if (init_from is not None and not ckpt_latest.exists()) else 3e-4
     actor_lr_min, actor_lr_max = 2.5e-5, 1e-3
     critic_lr_start, critic_lr_end = 5e-4, 1e-4
-    agent = PPOAgent().to(device)
+    agent = PPOAgent(mask_actor_contact_force=mask_actor_contact_force).to(device)
     actor_opt = torch.optim.Adam([*agent.actor_net.parameters(), agent.log_std], lr=actor_lr, eps=1e-5)
     critic_opt = torch.optim.Adam(agent.critic.parameters(), lr=critic_lr_start, eps=1e-5)
     obs_norm = RunningNorm(TEACHER_STATE_DIM, device)
@@ -183,6 +195,23 @@ def train(
         print(
             f"Auto-resumed at global_step={global_step:,}, stage={start_stage}, "
             f"stage_step={stage_step_resume:,}, actor_lr={actor_lr:.2e}, best_score={best_eval_score:.2f}"
+        )
+    elif init_from is not None:
+        if not init_from.exists():
+            raise FileNotFoundError(f"--init-from checkpoint not found: {init_from}")
+        ik = torch.load(init_from, map_location=device)
+        agent.actor_net.load_state_dict(ik["actor_state_dict"])
+        if "critic_state_dict" in ik:
+            agent.critic.load_state_dict(ik["critic_state_dict"])
+        if "log_std" in ik:
+            agent.log_std.data.copy_(ik["log_std"])
+        agent.log_std.data.clamp_(min=-1.6)
+        obs_norm.mean.copy_(ik["obs_mean"])
+        obs_norm.var.copy_(ik["obs_std"].pow(2))
+        obs_norm.count = float(ik.get("obs_count", 10000.0))
+        print(
+            f"Warm-started PPO from {init_from} (mask_actor_contact_force={mask_actor_contact_force}, "
+            f"actor_lr={actor_lr:.2e}, log_std_min={float(agent.log_std.min()):.2f})"
         )
 
     if not metrics_csv.exists():
@@ -476,6 +505,7 @@ def train(
                     "action_head": "linear",
                     "connector_type": connector_type,
                     "clearance_mm": clear_mm,
+                    "mask_actor_contact_force": bool(mask_actor_contact_force),
                     "actor_state_dict": agent.actor_net.state_dict(),
                     "critic_state_dict": agent.critic.state_dict(),
                     "log_std": agent.log_std.data,
@@ -539,6 +569,8 @@ def main() -> None:
     parser.add_argument("--log-every", type=int, default=7)
     parser.add_argument("--max-updates", type=int, default=0)
     parser.add_argument("--sim-backend", choices=("auto", "gpu", "cpu"), default="auto")
+    parser.add_argument("--mask-actor-contact-force", action="store_true")
+    parser.add_argument("--init-from", type=Path, default=None)
     args = parser.parse_args()
 
     train(
@@ -556,6 +588,8 @@ def main() -> None:
         log_every=args.log_every,
         max_updates=args.max_updates,
         sim_backend=args.sim_backend,
+        mask_actor_contact_force=args.mask_actor_contact_force,
+        init_from=args.init_from,
     )
 
 

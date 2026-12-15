@@ -15,7 +15,6 @@ import gymnasium as gym
 import numpy as np
 import torch
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Dataset
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -46,7 +45,8 @@ class MemmapDAggerBuffer:
         if reset and buf_dir.exists():
             shutil.rmtree(buf_dir)
         buf_dir.mkdir(parents=True, exist_ok=True)
-        mode = "r+" if (not reset and (buf_dir / "act.dat").exists()) else "w+"
+        self.existing = bool(not reset and (buf_dir / "act.dat").exists())
+        mode = "r+" if self.existing else "w+"
 
         self.wrist = np.memmap(buf_dir / "wrist.dat", dtype=np.uint8, mode=mode, shape=(capacity, wrist_ch, 128, 128))
         self.global_cam = np.memmap(buf_dir / "global.dat", dtype=np.uint8, mode=mode, shape=(capacity, 3, 128, 128))
@@ -58,6 +58,12 @@ class MemmapDAggerBuffer:
         self.weight = np.memmap(buf_dir / "weight.dat", dtype=np.float32, mode=mode, shape=(capacity,))
         self.size = 0
         self.cursor = 0
+        self.anchor_size = 0
+
+    def lock_anchor(self) -> None:
+        self.anchor_size = self.size
+        if self.cursor < self.anchor_size:
+            self.cursor = self.anchor_size
 
     def append_batch(
         self,
@@ -71,14 +77,18 @@ class MemmapDAggerBuffer:
         n = int(act.shape[0])
         if n == 0:
             return
-        idx = (np.arange(n) + self.cursor) % self.capacity
+        ring_cap = max(1, self.capacity - self.anchor_size)
+        if self.cursor < self.anchor_size:
+            self.cursor = self.anchor_size
+        rel = self.cursor - self.anchor_size
+        idx = self.anchor_size + ((np.arange(n) + rel) % ring_cap)
         self.wrist[idx] = wrist
         self.global_cam[idx] = global_cam
         self.proprio_hist[idx] = proprio_hist
         self.act[idx] = act
         self.aux[idx] = aux
         self.weight[idx] = weight
-        self.cursor = int((self.cursor + n) % self.capacity)
+        self.cursor = self.anchor_size + int((rel + n) % ring_cap)
         self.size = min(self.capacity, self.size + n)
 
     def flush(self) -> None:
@@ -86,56 +96,82 @@ class MemmapDAggerBuffer:
             arr.flush()
 
 
-class MemmapDataset(Dataset):
-    """Dataset view over MemmapDAggerBuffer with photometric & torque domain randomization."""
+def _iter_chunked_batches(
+    buf: MemmapDAggerBuffer,
+    p_mean: torch.Tensor,
+    p_std: torch.Tensor,
+    batch_size: int,
+    device: torch.device,
+    augment: bool = True,
+    sub_chunk: int = 512,
+    macro_k: int = 4,
+    max_epoch_samples: int = 45056,
+    polish_jitter: bool = False,
+):
+    """Stream shuffled multi-slice sequential reads to GPU with vectorized augmentation."""
+    n_total = buf.size
+    slices = [(s, min(s + sub_chunk, n_total)) for s in range(0, n_total, sub_chunk)]
+    if max_epoch_samples > 0 and n_total > max_epoch_samples:
+        k_pick = min(len(slices), max(1, max_epoch_samples // sub_chunk))
+        weights = np.ones(len(slices), dtype=np.float64)
+        for i, (_, e) in enumerate(slices):
+            age = (buf.cursor - e) % n_total if buf.size == buf.capacity else (n_total - e)
+            if age < 0.4 * n_total:
+                weights[i] = 1.6
+        order = np.random.choice(len(slices), size=k_pick, replace=False, p=weights / weights.sum())
+    else:
+        order = np.random.permutation(len(slices))
+    mean_v = p_mean.view(1, 1, -1)
+    std_v = torch.clamp(p_std, min=1e-2).view(1, 1, -1)
 
-    def __init__(
-        self,
-        buf: MemmapDAggerBuffer,
-        p_mean: torch.Tensor,
-        p_std: torch.Tensor,
-        augment: bool = True,
-    ) -> None:
-        self.buf = buf
-        self.length = buf.size
-        self.p_mean = p_mean.cpu().numpy()
-        self.p_std = np.maximum(p_std.cpu().numpy(), 1e-2)
-        self.augment = augment
+    for g_idx in range(0, len(order), macro_k):
+        group = [slices[int(k)] for k in order[g_idx : g_idx + macro_k]]
+        if len(group) == 1:
+            s0, e0 = group[0]
+            w_np = np.array(buf.wrist[s0:e0], copy=True)
+            g_np = np.array(buf.global_cam[s0:e0], copy=True)
+            p_np = np.array(buf.proprio_hist[s0:e0], copy=True)
+            a_np = np.array(buf.act[s0:e0], copy=True)
+            aux_np = np.array(buf.aux[s0:e0], copy=True)
+            wt_np = np.array(buf.weight[s0:e0], copy=True)
+        else:
+            w_np = np.concatenate([buf.wrist[s:e] for s, e in group], axis=0)
+            g_np = np.concatenate([buf.global_cam[s:e] for s, e in group], axis=0)
+            p_np = np.concatenate([buf.proprio_hist[s:e] for s, e in group], axis=0)
+            a_np = np.concatenate([buf.act[s:e] for s, e in group], axis=0)
+            aux_np = np.concatenate([buf.aux[s:e] for s, e in group], axis=0)
+            wt_np = np.concatenate([buf.weight[s:e] for s, e in group], axis=0)
 
-    def __len__(self) -> int:
-        return self.length
+        w_t = torch.from_numpy(w_np).to(device=device, dtype=torch.float32) * (1.0 / 255.0)
+        g_t = torch.from_numpy(g_np).to(device=device, dtype=torch.float32) * (1.0 / 255.0)
+        p_t = torch.clamp((torch.from_numpy(p_np).to(device=device, dtype=torch.float32) - mean_v) / std_v, -10.0, 10.0)
+        a_t = torch.from_numpy(a_np).to(device=device, dtype=torch.float32)
+        aux_t = torch.from_numpy(aux_np).to(device=device, dtype=torch.float32)
+        wt_t = torch.from_numpy(wt_np).to(device=device, dtype=torch.float32)
 
-    def __getitem__(self, idx: int):
-        w = self.buf.wrist[idx].astype(np.float32) / 255.0
-        g = self.buf.global_cam[idx].astype(np.float32) / 255.0
-        p_raw = self.buf.proprio_hist[idx].astype(np.float32)
-        p = np.clip((p_raw - self.p_mean) / self.p_std, -10.0, 10.0)
-        a = self.buf.act[idx].copy()
-        aux = self.buf.aux[idx].copy()
-        wt = float(self.buf.weight[idx])
+        m = w_t.shape[0]
+        if augment:
+            lo_j, hi_j = (0.92, 1.08) if polish_jitter else (0.85, 1.15)
+            lo_c, hi_c = (0.97, 1.03) if polish_jitter else (0.94, 1.06)
+            p_noise = 0.0015 if polish_jitter else 0.003
+            gain = torch.empty((m, 1, 1, 1), device=device).uniform_(lo_j, hi_j)
+            contrast = torch.empty((m, 1, 1, 1), device=device).uniform_(lo_j, hi_j)
+            ch_gain = torch.empty((m, 3, 1, 1), device=device).uniform_(lo_c, hi_c)
+            w_rgb = w_t[:, :3]
+            w_m = w_rgb.mean(dim=(1, 2, 3), keepdim=True)
+            w_t[:, :3] = torch.clamp(((w_rgb - w_m) * contrast + w_m) * gain * ch_gain, 0.0, 1.0)
+            g_m = g_t.mean(dim=(1, 2, 3), keepdim=True)
+            g_t = torch.clamp(((g_t - g_m) * contrast + g_m) * gain * ch_gain, 0.0, 1.0)
 
-        if self.augment:
-            gain = float(np.random.uniform(0.85, 1.15))
-            contrast = float(np.random.uniform(0.85, 1.15))
-            ch_gain = np.random.uniform(0.94, 1.06, size=(3, 1, 1)).astype(np.float32)
-            for img_rgb in (w[:3], g):
-                m = float(img_rgb.mean())
-                img_rgb[:] = np.clip(((img_rgb - m) * contrast + m) * gain * ch_gain, 0.0, 1.0)
+            p_t[:, :, :26].add_(torch.randn_like(p_t[:, :, :26]) * p_noise)
+            p_t[:, :, 32:].add_(torch.randn_like(p_t[:, :, 32:]) * p_noise)
 
-            # Randomize motor torque scale & noise for GPU->CPU / sim-to-real transfer.
-            tau_scale = np.random.uniform(0.55, 1.45, size=(1, 6)).astype(np.float32)
-            p[:, 26:32] = p[:, 26:32] * tau_scale + np.random.normal(0.0, 0.025, size=(p.shape[0], 6)).astype(np.float32)
-            p[:, :26] += np.random.normal(0.0, 0.003, size=(p.shape[0], 26)).astype(np.float32)
-            p[:, 32:] += np.random.normal(0.0, 0.003, size=(p.shape[0], p.shape[1] - 32)).astype(np.float32)
-
-        return (
-            torch.from_numpy(w),
-            torch.from_numpy(g),
-            torch.from_numpy(p),
-            torch.from_numpy(a),
-            torch.from_numpy(aux),
-            torch.tensor(wt, dtype=torch.float32),
-        )
+        perm = torch.randperm(m, device=device)
+        for bi in range(0, m, batch_size):
+            b_idx = perm[bi : bi + batch_size]
+            if b_idx.numel() < batch_size and n_total >= batch_size and bi > 0:
+                continue
+            yield w_t[b_idx], g_t[b_idx], p_t[b_idx], a_t[b_idx], aux_t[b_idx], wt_t[b_idx]
 
 
 def _extract_images(obs: Dict[str, Any], use_depth: bool) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -209,6 +245,7 @@ def collect_dagger_batch(
     use_depth: bool,
     filter_success_only: bool = False,
     noise_sigma: float = 0.0,
+    mask_teacher_force: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, Dict[str, Any]]:
     uw = env.unwrapped
     b = uw.num_envs
@@ -223,6 +260,8 @@ def collect_dagger_batch(
     prop0 = uw.get_student_proprio().to(device)
     hist_buf = prop0.unsqueeze(1).expand(-1, hist_len, -1).clone()
     seated_streak = torch.zeros(b, dtype=torch.int32, device=device)
+    stall_streak = torch.zeros(b, dtype=torch.int32, device=device)
+    best_depth_mm = torch.zeros(b, dtype=torch.float32, device=device)
 
     per_step_w: List[torch.Tensor] = []
     per_step_g: List[torch.Tensor] = []
@@ -241,7 +280,10 @@ def collect_dagger_batch(
             hist_buf = torch.cat([hist_buf[:, 1:, :], prop.unsqueeze(1)], dim=1)
 
         s_vec = uw.get_teacher_state().float().to(device)
-        t_act = teacher(torch.clamp((s_vec - t_mean) / t_std, -10.0, 10.0))
+        t_in = torch.clamp((s_vec - t_mean) / t_std, -10.0, 10.0)
+        if mask_teacher_force:
+            t_in[..., -3:] = 0.0
+        t_act = teacher(t_in)
         geom = uw._compute_geometry()
         aux_pose = _compute_aux_pose(geom, device)
 
@@ -259,11 +301,16 @@ def collect_dagger_batch(
         else:
             exec_act = t_act
 
-        # Keep pre-step frame unless this env has already stayed seated for >= 25 steps.
-        keep_mask = seated_streak < 25
+        # Keep pre-step frame unless already seated >= 25 steps or stalled at throat >= 80 steps.
+        keep_mask = (seated_streak < 25) & (stall_streak < 80)
         near_plug = (~geom["is_grasped"]) & (geom["pinch_dist"] < 0.04)
         near_sock = geom["is_grasped"] & (geom["axial_h"] < 0.045)
-        wt = torch.where(near_plug | near_sock, torch.full((b,), 1.5, device=device), torch.ones(b, device=device))
+        in_throat = geom["is_grasped"] & (geom["axial_h"] < 0.025)
+        wt = torch.where(
+            in_throat & (stall_streak < 60),
+            torch.full((b,), 2.4, device=device),
+            torch.where(near_plug | near_sock, torch.full((b,), 1.2, device=device), torch.ones(b, device=device)),
+        )
 
         per_step_w.append((w_in * 255.0).clamp(0, 255).to(torch.uint8).cpu())
         per_step_g.append((g_rgb * 255.0).clamp(0, 255).to(torch.uint8).cpu())
@@ -275,7 +322,13 @@ def collect_dagger_batch(
 
         obs, _, _, _, _ = env.step(exec_act)
         ev = uw.evaluate()
+        g_after = uw._compute_geometry()
         cur_ok = ev["success"].to(device)
+        cur_dep = ev["insert_depth_mm"].to(device)
+        in_throat_after = g_after["is_grasped"].to(device) & (g_after["axial_h"].to(device) < 0.025) & (~cur_ok)
+        stall_cond = in_throat_after & (cur_dep <= best_depth_mm + 0.25)
+        stall_streak = torch.where(stall_cond, stall_streak + 1, torch.zeros_like(stall_streak))
+        best_depth_mm = torch.maximum(best_depth_mm, cur_dep)
         seated_streak = torch.where(cur_ok, seated_streak + 1, torch.zeros_like(seated_streak))
 
     ev_final = uw.evaluate()
@@ -483,12 +536,14 @@ def train_and_eval(args: argparse.Namespace) -> None:
     teacher.eval()
     t_mean = t_ck["obs_mean"].to(device=device, dtype=torch.float32)
     t_std = torch.clamp(t_ck["obs_std"].to(device=device, dtype=torch.float32), min=1e-2)
-    print(f"Loaded Stage-1 Teacher {args.teacher_ckpt} (step={int(t_ck.get('global_step', -1)):,})")
+    mask_t_force = bool(t_ck.get("mask_actor_contact_force", False))
+    print(f"Loaded Stage-1 Teacher {args.teacher_ckpt} (step={int(t_ck.get('global_step', -1)):,}, mask_force={mask_t_force})")
 
+    need_imagenet = args.pretrained and (args.init_from is None) and not (args.resume and (args.run_dir / "student_latest.pt").exists())
     student = ResNetVisionPolicy(
         proprio_dim=STUDENT_PROPRIO_DIM,
         action_dim=NUM_ACTIONS,
-        pretrained=args.pretrained,
+        pretrained=need_imagenet,
         wrist_in_channels=wrist_ch,
         use_global_cam=True,
         proprio_history_len=args.proprio_hist,
@@ -540,9 +595,47 @@ def train_and_eval(args: argparse.Namespace) -> None:
         p_std = torch.clamp(ck["proprio_std"].to(device=device, dtype=torch.float32), min=1e-2)
         start_round = int(ck.get("round_idx", -1)) + 1
         best_score = float(ck.get("best_score", -1e9))
-        buf.size = int(ck.get("buf_size", 0))
-        buf.cursor = int(ck.get("buf_cursor", 0))
-        print(f"Resumed {latest_path} at round {start_round}, best_score={best_score:.2f}, buf_size={buf.size:,}")
+        if buf.existing:
+            buf.size = int(ck.get("buf_size", 0))
+            buf.cursor = int(ck.get("buf_cursor", 0))
+            buf.anchor_size = int(ck.get("anchor_size", 0))
+            print(f"Resumed {latest_path} at round {start_round}, best_score={best_score:.2f}, buf_size={buf.size:,}, anchor={buf.anchor_size:,}")
+        else:
+            buf.size = 0
+            buf.cursor = 0
+            buf.anchor_size = 0
+            print(f"Resumed {latest_path} at round {start_round} on fresh VM; running 3-batch warm-refill...")
+            t_refill_succ = []
+            for rbi in range(2):
+                w0, g0, ph0, a0, aux0, wt0, st0 = collect_dagger_batch(
+                    env, teacher, t_mean, t_std, None, None, None,
+                    args.proprio_hist, 1.0, args.max_steps, args.seed + 700 + rbi * 50,
+                    device, args.use_wrist_depth, filter_success_only=args.filter_bc,
+                    mask_teacher_force=mask_t_force,
+                )
+                buf.append_batch(w0, g0, ph0, a0, aux0, wt0)
+                t_refill_succ.append(st0["succ_rate"])
+            buf.lock_anchor()
+            w1, g1, ph1, a1, aux1, wt1, st1 = collect_dagger_batch(
+                env, teacher, t_mean, t_std, ema_student, p_mean, p_std,
+                args.proprio_hist, args.dagger_beta, args.max_steps, args.seed + 801,
+                device, args.use_wrist_depth, filter_success_only=False, noise_sigma=args.rollout_noise,
+                mask_teacher_force=mask_t_force,
+            )
+            buf.append_batch(w1, g1, ph1, a1, aux1, wt1)
+            buf.flush()
+            print(
+                f"Warm-refill complete: teacher_succ={np.mean(t_refill_succ)*100:.1f}%, "
+                f"student_succ={st1['succ_rate']*100:.1f}%, total={buf.size:,} frames (anchor={buf.anchor_size:,})"
+            )
+    elif args.init_from is not None:
+        assert args.init_from.exists(), f"--init-from not found: {args.init_from}"
+        ik = torch.load(args.init_from, map_location=device)
+        student.load_state_dict(ik["model_state_dict"])
+        ema_student.load_state_dict(ik["model_state_dict"])
+        p_mean = ik["proprio_mean"].to(device=device, dtype=torch.float32)
+        p_std = torch.clamp(ik["proprio_std"].to(device=device, dtype=torch.float32), min=1e-2)
+        print(f"Warm-started student + norm from {args.init_from} (fresh optimizer & clean buffer)")
 
     csv_new = not (args.resume and metrics_path.exists())
     if csv_new:
@@ -565,6 +658,7 @@ def train_and_eval(args: argparse.Namespace) -> None:
                     env, teacher, t_mean, t_std, None, None, None,
                     args.proprio_hist, 1.0, args.max_steps, args.seed + bi * 100,
                     device, args.use_wrist_depth, filter_success_only=args.filter_bc,
+                    mask_teacher_force=mask_t_force,
                 )
                 buf.append_batch(w, g, ph, a, aux, wt)
                 t_succs.append(st["succ_rate"])
@@ -573,9 +667,11 @@ def train_and_eval(args: argparse.Namespace) -> None:
                     f"({st['kept_envs']}/{st['total_envs']} kept), +{st['kept_frames']:,} frames (total={buf.size:,})"
                 )
             buf.flush()
-            p_sample = buf.proprio_hist[: buf.size, -1, :].astype(np.float32)
-            p_mean = torch.from_numpy(p_sample.mean(axis=0)).to(device=device, dtype=torch.float32)
-            p_std = torch.clamp(torch.from_numpy(p_sample.std(axis=0)).to(device=device, dtype=torch.float32), min=1e-2)
+            buf.lock_anchor()
+            if p_mean is None or p_std is None:
+                p_sample = buf.proprio_hist[: buf.size, -1, :].astype(np.float32)
+                p_mean = torch.from_numpy(p_sample.mean(axis=0)).to(device=device, dtype=torch.float32)
+                p_std = torch.clamp(torch.from_numpy(p_sample.std(axis=0)).to(device=device, dtype=torch.float32), min=1e-2)
         else:
             beta = args.dagger_beta
             noise_sigma = args.rollout_noise if rnd <= 3 else 0.0
@@ -586,6 +682,7 @@ def train_and_eval(args: argparse.Namespace) -> None:
                     args.proprio_hist, beta, args.max_steps,
                     args.seed + 1000 * rnd + bi * 100,
                     device, args.use_wrist_depth, filter_success_only=False, noise_sigma=noise_sigma,
+                    mask_teacher_force=mask_t_force,
                 )
                 buf.append_batch(w, g, ph, a, aux, wt)
                 print(
@@ -595,38 +692,34 @@ def train_and_eval(args: argparse.Namespace) -> None:
             buf.flush()
 
         assert p_mean is not None and p_std is not None
-        ds = MemmapDataset(buf, p_mean, p_std, augment=True)
-        dl = DataLoader(
-            ds,
-            batch_size=min(args.batch_size, max(1, len(ds))),
-            shuffle=True,
-            drop_last=len(ds) >= args.batch_size,
-            num_workers=2 if device.type == "cuda" else 0,
-            pin_memory=(device.type == "cuda"),
-        )
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer, T_max=max(1, args.epochs_per_round * max(1, len(dl))), eta_min=args.lr * 0.15
-        )
-        # Reset LR to round peak -> anneal down cleanly each round.
+        round_lr = max(6e-5, args.lr * (0.90 ** rnd))
         for pg in optimizer.param_groups:
-            pg["lr"] = args.lr
+            pg["lr"] = round_lr
+        epoch_n = min(buf.size, args.max_epoch_samples) if args.max_epoch_samples > 0 else buf.size
+        steps_per_ep = max(1, epoch_n // max(1, args.batch_size))
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=max(1, args.epochs_per_round * steps_per_ep), eta_min=round_lr * 0.15
+        )
 
         student.train()
+        t_ep0 = time.time()
         last_tot, last_act, last_aux = 0.0, 0.0, 0.0
         for ep in range(args.epochs_per_round):
             tot_l, act_l, aux_l, nb = 0.0, 0.0, 0.0, 0
-            for wb, gb, pb, ab, auxb, wtb in dl:
-                wb = wb.to(device, non_blocking=True)
-                gb = gb.to(device, non_blocking=True)
-                pb = pb.to(device, non_blocking=True)
-                ab = ab.to(device, non_blocking=True)
-                auxb = auxb.to(device, non_blocking=True)
-                wtb = wtb.to(device, non_blocking=True)
-
+            for wb, gb, pb, ab, auxb, wtb in _iter_chunked_batches(
+                buf, p_mean, p_std, min(args.batch_size, max(1, buf.size)), device,
+                augment=True, max_epoch_samples=args.max_epoch_samples, polish_jitter=args.polish_jitter,
+            ):
                 optimizer.zero_grad(set_to_none=True)
                 with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
                     pa, paux = student(wb, pb, gb)
-                    l_act_per = F.smooth_l1_loss(pa, ab, beta=0.1, reduction="none").mean(dim=-1)
+                    l_act_l1 = F.smooth_l1_loss(pa, ab, beta=0.05, reduction="none").mean(dim=-1)
+                    pa_arm, ab_arm = pa[:, :6], ab[:, :6]
+                    ab_norm = ab_arm.norm(dim=-1)
+                    pa_norm = pa_arm.norm(dim=-1)
+                    l_dir = (1.0 - F.cosine_similarity(pa_arm, ab_arm, dim=-1)) * (ab_norm > 0.15).float()
+                    l_norm = F.smooth_l1_loss(pa_norm, ab_norm, beta=0.05, reduction="none") * (ab_norm > 0.15).float()
+                    l_act_per = l_act_l1 + 0.10 * l_dir + 0.25 * l_norm
                     l_aux_per = F.smooth_l1_loss(paux, auxb, beta=0.1, reduction="none").mean(dim=-1)
                     loss_act = (l_act_per * wtb).mean()
                     loss_aux = (l_aux_per * wtb).mean()
@@ -646,6 +739,12 @@ def train_and_eval(args: argparse.Namespace) -> None:
             last_tot = tot_l / max(1, nb)
             last_act = act_l / max(1, nb)
             last_aux = aux_l / max(1, nb)
+            if (ep + 1) % 4 == 0 or (ep + 1) == args.epochs_per_round:
+                print(
+                    f"  [R{rnd} ep {ep+1}/{args.epochs_per_round}] loss={last_tot:.4f} "
+                    f"(act={last_act:.4f}, aux={last_aux:.4f}) | dt={time.time()-t_ep0:.1f}s",
+                    flush=True,
+                )
 
         res = eval_student(
             env, ema_student, p_mean, p_std, args.proprio_hist,
@@ -660,10 +759,8 @@ def train_and_eval(args: argparse.Namespace) -> None:
             f"dep={res['depth_mm']:.1f}mm | F={res['peak_f_n']:.1f}N | [{nz}] | wall={wall_min:.1f}m"
         )
 
-        payload = {
+        best_payload = {
             "model_state_dict": ema_student.state_dict(),
-            "raw_state_dict": student.state_dict(),
-            "optimizer_state_dict": optimizer.state_dict(),
             "proprio_mean": p_mean.cpu(),
             "proprio_std": p_std.cpu(),
             "wrist_in_channels": wrist_ch,
@@ -679,13 +776,19 @@ def train_and_eval(args: argparse.Namespace) -> None:
             "val_succ": res["succ_rate"],
             "val_kp_mm": res["kp_mm"],
             "val_depth_mm": res["depth_mm"],
+        }
+        latest_payload = {
+            **best_payload,
+            "raw_state_dict": student.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
             "buf_size": buf.size,
             "buf_cursor": buf.cursor,
+            "anchor_size": buf.anchor_size,
         }
-        torch.save(payload, latest_path)
+        torch.save(latest_payload, latest_path)
         if res["score"] > best_score:
             best_score = res["score"]
-            torch.save(payload, best_path)
+            torch.save(best_payload, best_path)
             print(f"    -> New best saved: {best_path} (score={best_score:.2f}, succ={res['succ_rate']*100:.1f}%)")
 
         with open(metrics_path, "a", newline="") as f:
@@ -706,6 +809,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--teacher-ckpt", type=Path, default=Path("pretrained/yam_rj45_teacher_s5_best.pt"))
     parser.add_argument("--student-ckpt", type=Path, default=None)
+    parser.add_argument("--init-from", type=Path, default=None)
     parser.add_argument("--run-dir", type=Path, default=Path("checkpoints/yam_rj45_vision_student_v1"))
     parser.add_argument("--buf-dir", type=Path, default=None)
     parser.add_argument("--connector", choices=tuple(CONNECTOR_SPECS.keys()), default="rj45")
@@ -718,11 +822,13 @@ def main() -> None:
     parser.add_argument("--rollout-noise", type=float, default=0.015)
     parser.add_argument("--max-steps", type=int, default=350)
     parser.add_argument("--max-frames", type=int, default=120_000)
+    parser.add_argument("--max-epoch-samples", type=int, default=45056)
     parser.add_argument("--epochs-per-round", type=int, default=12)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--proprio-hist", type=int, default=8)
     parser.add_argument("--use-wrist-depth", action="store_true")
+    parser.add_argument("--polish-jitter", action="store_true")
     parser.add_argument("--pretrained", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--filter-bc", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--sim-backend", choices=("auto", "gpu", "cpu"), default="auto")

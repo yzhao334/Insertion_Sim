@@ -91,6 +91,7 @@ def diagnose(
     actor.eval()
     obs_mean = ck["obs_mean"].to(device=device, dtype=torch.float32)
     obs_std = torch.clamp(ck["obs_std"].to(device=device, dtype=torch.float32), min=1e-2)
+    mask_force = bool(ck.get("mask_actor_contact_force", False))
 
     modes = [
         ("pre_grasped", 1.0, 0.0),
@@ -146,6 +147,8 @@ def diagnose(
                 with torch.no_grad():
                     s = uw.get_teacher_state().float()
                     sn = torch.clamp((s - obs_mean) / obs_std, -10.0, 10.0)
+                    if mask_force:
+                        sn[..., -3:] = 0.0
                     act = actor(sn)
                 env.step(act)
                 g = uw._compute_geometry()

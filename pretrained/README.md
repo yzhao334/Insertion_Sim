@@ -1,31 +1,39 @@
 # Pretrained Checkpoints
 
-## `yam_rj45_teacher_s5_best.pt`
-- **Task / Connector:** `YamConnectorInsertion-v1` (`rj45`, final radial clearance `0.10 mm`)
-- **Action / Control Interface:** 7-DoF (`6` arm delta joint targets around `q_arm` + `1` gripper target) @ `50 Hz` control through `0.5–1.0 Hz` discrete 1st-order LPF, `sim_freq = 1000 Hz`
-- **Pose Randomization:** `socket_xy_range = ±35 mm`, `socket_yaw = ±25°`, `plug_xy_range = ±25 mm`, `plug_yaw = ±15°`
-- **Training Provenance:** Stage 5 (`100%` `full_home` pickup-and-insert polish) of closed-loop PPO run `yam_rj45_teacher_local_v1` — saved at `global_step = 44,236,800` (`stage = 5`, `stage_step = 14,450,688`, `best_eval_score = 119.77`, `96.35%` training peak)
+| Checkpoint | Stage / Inputs | Size | GPU Eval (`rj45`, `0.10 mm`) | Local CPU Eval (`1000 Hz`, `seed=0`) |
+| :--- | :--- | :---: | :---: | :---: |
+| [`yam_rj45_vision_student_best.pt`](yam_rj45_vision_student_best.pt) | **Stage 2 Vision Student** (wrist RGB + global RGB + 8-step `49-dim` proprio, no external F/T) | `6.5 MB` | **`29/32 (90.6%)`** VAL / **`57/64 (89.1%)`** (`seed=10000`, `kp=1.38 mm`) | **`19/20 (95.0%)`**, `kp=0.56 mm`, `mean_peak_F=65.1 N`, **`mean_F_100ms=21.6 N`** |
+| [`yam_rj45_teacher_forcefree_best.pt`](yam_rj45_teacher_forcefree_best.pt) | **Stage 1B Asymmetric Force-Free Teacher** (`actor` masks `contact_f`; `12M` fine-tune) | `988 KB` | **`58/64 (90.6%)`** (`seed=10000`, `kp=1.13 mm`) / `95.4%` rollout | **`20/20 (100.0%)`**, `kp=0.10 mm`, `mean_peak_F=83.1 N`, **`mean_F_100ms=23.3 N`** |
+| [`yam_rj45_teacher_s5_best.pt`](yam_rj45_teacher_s5_best.pt) | **Stage 1A Privileged Teacher** (5-stage PPO, `44.2M` steps, includes sim `contact_f`) | `2.9 MB` | **`121/128 (94.53%)`** (`seed=10000`) / `32/32` (`seed=0`) | `8/10 (80.0%)` (`kp=2.65 mm`; relies on GPU PCM `contact_f`) |
 
-### Verification Benchmarks (`rj45`, `0.10 mm`, `full_home`, `1000 Hz`)
+---
 
-| Eval Setup | Success Rate | Mean KP Err | Mean Depth | Contact Force Notes |
-| :--- | :---: | :---: | :---: | :--- |
-| GPU `diagnose_ckpt.py` (`seed=0`, `32` eps, `LPF=0.5–1.0 Hz`) | **`32/32 (100.0%)`** | `0.1 mm` | `14.0 mm` | GPU PCM transient spikes (`mean_peak_F = 247.1 N`) |
-| GPU `diagnose_ckpt.py` (`seed=10000`, `128` eps, `LPF=0.5–1.0 Hz`) | **`121/128 (94.53%)`** | `0.84 mm` | `13.27 mm` | GPU PhysX PCM (`enable_pcm` forced ON by SAPIEN GPU) |
-| Local CPU `eval_policy.py` (`seed=0`, `10` eps, `LPF=0.5–1.0 Hz`) | **`8/10 (80.0%)`** | `2.65 mm` | `14.0 mm` (seated) | CPU SAT (`enable_pcm=False`): `18.4–88.2 N` (`169.0 N` peak on ep 10); 2 slow-LPF (`0.56–0.58 Hz`) rim stalls (`1.2–1.3 mm`) |
-| Non-RL Rigid IK (`demo_insertion.py`, `seed=0`, `LPF=0.75 Hz`) | `0/1 (0.0%)` | `11.90 mm` | `2.1 / 14.0 mm` | Rim-blocked under LPF lag (`peak_F = 10.9 N`) |
+## Checkpoint Details & Provenance
 
-### Quick Local CPU Evaluation (Any Fresh Clone)
+- **Shared Task Spec:** `YamConnectorInsertion-v1`, `rj45` (`0.10 mm` radial clearance, `14.0 mm` cavity depth), `full_home` pickup (`±35 mm` / `±25°` socket, `±25 mm` / `±15°` plug randomization), `50 Hz` delta control through `0.5–1.0 Hz` discrete 1st-order LPF, `1000 Hz` physics.
+- **`yam_rj45_vision_student_best.pt` (`v4_forcefree` R6 EMA):** ImageNet `ResNet-18` (`wrist_cam` `layer2` + `global_cam` `layer2` + 8-step `49-dim` proprioception) distilled via chunked `numpy.memmap` DAgger (`100,000` frames, `6` rounds) with arm-only direction + magnitude matching loss from `yam_rj45_teacher_forcefree_best.pt`.
+- **`yam_rj45_teacher_forcefree_best.pt` (`11,993,088` steps):** Asymmetric actor–critic fine-tune of `yam_rj45_teacher_s5_best.pt` where normalized `contact_f` (`[-3:]`) is zero-masked from the actor while retained in the critic. Eliminates GPU PCM-to-CPU SAT `contact_f` shift and provides a clean vision-transferable teacher.
+- **Contact Force Metrics:** `peak_F` logs single-substep solver impact spikes; `F_100ms` reports the maximum `100 ms` (`5`-step) rolling mean contact force (`~9–33 N` nominal on `19/20` episodes).
+
+---
+
+## Quick Local CPU Evaluation
 
 ```bash
-# 1. Realistic 10-episode CPU benchmark (1000 Hz physics, randomized 0.5-1.0 Hz LPF, full_home)
+# 1. Stage-2 Dual-Camera Vision Student (20-ep CPU benchmark, 1000 Hz, 0.5-1.0 Hz LPF)
 MPLCONFIGDIR=/tmp/mpl uv run python scripts/eval_policy.py \
-  --policy pretrained/yam_rj45_teacher_s5_best.pt \
-  --connector rj45 --episodes 10
+  --policy pretrained/yam_rj45_vision_student_best.pt \
+  --connector rj45 --episodes 20 --seed 0
 
-# 2. Record a 3-episode multi-camera video (MP4 + GIF) on CPU (requires Vulkan / mesa-vulkan-drivers)
+# 2. Record a 3-episode Vision Student video (MP4 + GIF, requires Vulkan / mesa-vulkan-drivers)
 MPLCONFIGDIR=/tmp/mpl uv run python scripts/eval_policy.py \
-  --policy pretrained/yam_rj45_teacher_s5_best.pt \
+  --policy pretrained/yam_rj45_vision_student_best.pt \
   --connector rj45 --episodes 3 --record-episodes 3 --seed 0 \
-  --record outputs/eval_rl_teacher.mp4 --record-gif outputs/eval_rl_teacher.gif
+  --record outputs/eval_vision_student.mp4 --record-gif outputs/eval_vision_student.gif
+
+# 3. Asymmetric Force-Free Teacher CPU benchmark & 3-mode GPU/CPU diagnostic
+MPLCONFIGDIR=/tmp/mpl uv run python scripts/eval_policy.py \
+  --policy pretrained/yam_rj45_teacher_forcefree_best.pt --connector rj45 --episodes 20 --seed 0
+MPLCONFIGDIR=/tmp/mpl uv run python scripts/diagnose_ckpt.py \
+  --ckpt pretrained/yam_rj45_teacher_forcefree_best.pt --episodes 10
 ```
